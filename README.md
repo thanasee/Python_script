@@ -54,14 +54,16 @@ Enforces rotational sum rules (Huang and Born-Huang) on second-order interatomic
 Usage: enforceIFC.py <input FORCE_CONSTANTS> <output FORCE_CONSTANTS>
 ```
 
-File format is auto-detected from the extension: `.hdf5` → HDF5; any other extension → Phonopy text format. Both input and output independently follow this rule. The cutoff radius for the hiPhive cluster space is set to the maximum cutoff supported by the supercell geometry minus a small margin (10<sup>–5</sup> Å).
+File format is auto-detected from the extension: `.hdf5` → HDF5; any other extension → Phonopy text format. Both input and output independently follow this rule. The input IFC2 must be in full format (N × N); a compact file (e.g. the Phono3py 4.x default `fc2.hdf5`) stops the script with an `ERROR!`. The output is always full format. The cutoff radius for the hiPhive cluster space is set to the maximum cutoff supported by the supercell geometry minus a margin of 10<sup>–3</sup> Å. The margin must be clearly larger than hiPhive's symmetry tolerance (10<sup>–5</sup> Å), because for even supercell dimensions a neighbor shell lies exactly at the maximum cutoff.
+
+**Correction only:** The IFC2 is projected onto the hiPhive cluster space and the sum rules are enforced on the parameters; the difference between the corrected and uncorrected reconstructions is then added to the input IFC2. Pairs beyond the cutoff (e.g. the shell at half the supercell length) are therefore kept as they are instead of being set to zero, and an input that already satisfies the sum rules is returned unchanged.
 
 **Defaults (when arguments are omitted):**
 - `input FORCE_CONSTANTS` — `FORCE_CONSTANTS` (Phonopy text format)
 - `output FORCE_CONSTANTS` — `<input_basename>_rot` (same format as input; e.g., `FORCE_CONSTANTS_rot` or `FORCE_CONSTANTS_rot.hdf5`)
 
 **Auto-generation of IFC file (when `input FORCE_CONSTANTS` is omitted and `FORCE_CONSTANTS` is absent; Phonopy 4.x CLI):**
-1. If `phonopy_params.yaml` is not present, runs `phonopy-init --fz vaspout-sposcar.h5 $(printf "%s\n" vaspout-*.h5 | grep -v '^vaspout-sposcar.h5$') --sp` to generate it
+1. If `phonopy_params.yaml` is not present, runs `phonopy-init --fz vaspout-sposcar.h5 $(printf "%s\n" vaspout-*.h5 | grep -v '^vaspout-sposcar.h5$') --sp` to generate it (requires `phonopy_disp.yaml` in the working directory)
 2. Runs `phonopy phonopy_params.yaml --writefc --full-fc` to write `FORCE_CONSTANTS`
 
 **Output:** One IFC2 file with rotational sum rules enforced, ready for use with Phonopy or Phono3py.
