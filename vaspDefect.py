@@ -490,9 +490,10 @@ Input element-symbol and/or atom-indexes to choose ({1:>3} to {total_atoms:>3})
 def unwrap(positions_direct):
     """Reconstruct a contiguous cluster by unwrapping periodic boundary conditions.
 
-    Shifts all atoms into the minimum-image frame relative to atom[0], so that
-    atoms split across a cell boundary are treated as geometrically contiguous.
-    Interatomic distances are preserved exactly.
+    Along each axis, the largest gap between atoms is taken as the empty space
+    (vacuum, or the space around a small group), and the atoms are made
+    contiguous across it. Works for any thickness smaller than the cell and
+    does not depend on atom order. Atom[0] keeps its original coordinate.
 
     Parameters
     ----------
@@ -503,10 +504,17 @@ def unwrap(positions_direct):
     reference : np.ndarray (3,)   — fractional coordinate of atom[0]
     unwrapped : np.ndarray (N, 3) — unwrapped fractional coordinates
     """
+
     reference = np.copy(positions_direct[0])
-    delta = positions_direct - reference
-    delta -= np.round(delta)
-    return reference, reference + delta
+    unwrapped = np.empty_like(positions_direct)
+    for i in range(3):
+        frac = positions_direct[:, i] % 1.0
+        order = np.sort(frac)
+        gaps = np.diff(np.append(order, order[0] + 1.0))
+        bottom = order[(np.argmax(gaps) + 1) % len(order)]
+        unwrapped[:, i] = reference[i] + ((frac - bottom) % 1.0 - (frac[0] - bottom) % 1.0)
+
+    return reference, unwrapped
 
 
 def apply_vacancy(positions_cartesian, positions_direct, species, selective_dynamics, flags, selected_atoms):
@@ -587,7 +595,7 @@ def apply_interstitial(lattice_matrix, positions_cartesian, positions_direct,
     or by manual fractional coordinate input.
 
     The interstitial site is the mean fractional coordinate of >= 2 selected atoms
-    (minimum image convention applied per component before averaging) or a
+    (rebuilt in one piece with unwrap() before averaging) or a
     user-supplied direct coordinate. The new atom is inserted:
       - after the last atom of matching species, if the element already exists
       - after the last atom of all existing species, if the element is new
@@ -694,6 +702,9 @@ def apply_displacement(lattice_matrix, positions_cartesian, positions_direct,
 
     Atoms eligible for displacement are detected by Cartesian Z > threshold,
     where threshold is the midpoint of the largest gap in sorted Cartesian Z values.
+    For this detection only, the structure is first rebuilt in one piece along c
+    with unwrap() (a and b unchanged), so the vacuum lies outside the Z range even
+    when the slab is split across the cell boundary.
     The user selects which detected atoms to displace. The target XY position
     is defined by one of two modes:
       1) Centroid of selected reference atoms (unwrapped for PBC);
@@ -720,7 +731,13 @@ def apply_displacement(lattice_matrix, positions_cartesian, positions_direct,
         flags               : np.ndarray or None
     """
     total_atoms = len(species)
-    z_cartesian = positions_cartesian[:, 2]
+
+    # Rebuild the structure in one piece along c (a and b unchanged) so the vacuum lies
+    # outside the Z range; the largest gap left is between substrate and adsorbate
+    _, unwrapped = unwrap(positions_direct)
+    rebuilt_direct = positions_direct.copy()
+    rebuilt_direct[:, 2] = unwrapped[:, 2]
+    z_cartesian = (rebuilt_direct @ lattice_matrix)[:, 2]
 
     # Auto-detect threshold via largest gap in sorted Cartesian Z values
     z_sorted = np.sort(z_cartesian)
