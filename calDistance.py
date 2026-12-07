@@ -695,13 +695,44 @@ def atom_pairs(total_atoms, positions_cartesian, labels, image_offsets):
         o.write(f"      Average   {np.mean(distances):>12.8f}\n")
 
 
+def unwrap(positions_direct):
+    """Reconstruct a contiguous cluster by unwrapping periodic boundary conditions.
+
+    Along each axis, the largest gap between atoms is taken as the empty space
+    (vacuum, or the space around a small group), and the atoms are made
+    contiguous across it. Works for any thickness smaller than the cell and
+    does not depend on atom order. Atom[0] keeps its original coordinate.
+
+    Parameters
+    ----------
+    positions_direct : np.ndarray (N, 3) — fractional coordinates in [0, 1)
+
+    Returns
+    -------
+    reference : np.ndarray (3,)   — fractional coordinate of atom[0]
+    unwrapped : np.ndarray (N, 3) — unwrapped fractional coordinates
+    """
+
+    reference = np.copy(positions_direct[0])
+    unwrapped = np.empty_like(positions_direct)
+    for i in range(3):
+        frac = positions_direct[:, i] % 1.0
+        order = np.sort(frac)
+        gaps = np.diff(np.append(order, order[0] + 1.0))
+        bottom = order[(np.argmax(gaps) + 1) % len(order)]
+        unwrapped[:, i] = reference[i] + ((frac - bottom) % 1.0 - (frac[0] - bottom) % 1.0)
+
+    return reference, unwrapped
+
+
 def atom_molecule(lattice_matrix, total_atoms, positions_cartesian, species, labels, image_offsets):
     """Method 3: compute distances from selected atoms to molecule centroids.
 
     For each pair, prompts for a reference atom and a group of atoms
     defining the molecule. The distance is measured from the reference atom
     to the centroid (geometric center) of the selected molecule atoms,
-    unwrapped across periodic boundaries relative to the first selected atom.
+    unwrapped across periodic boundaries with unwrap() (largest gap per axis
+    taken as the empty space), so any molecule smaller than the cell stays intact.
     Prints results to stdout and writes to distance-atom-molecule.dat.
 
     Parameters
@@ -757,9 +788,8 @@ def atom_molecule(lattice_matrix, total_atoms, positions_cartesian, species, lab
         # Unwrap the molecule across periodic boundaries before taking its centroid
         targets = list(dict.fromkeys(targets))
         targets_direct = cartesian_to_direct(lattice_matrix, positions_cartesian[targets])
-        delta = targets_direct - targets_direct[0]
-        delta -= np.round(delta)
-        target_site = direct_to_cartesian(lattice_matrix, np.mean(targets_direct[0] + delta, axis=0))  # centroid (3,)
+        _, unwrapped = unwrap(targets_direct)
+        target_site = direct_to_cartesian(lattice_matrix, np.mean(unwrapped, axis=0))  # centroid (3,)
         min_distance = min_image_distance(positions_cartesian[index_select], target_site, image_offsets)
         pair.append((labels[index_select], str(i + 1).zfill(digits)))
         distances.append(min_distance)
@@ -778,10 +808,13 @@ def atom_molecule(lattice_matrix, total_atoms, positions_cartesian, species, lab
         o.write(f"        Average   {np.mean(distances):>12.8f}\n")
 
 
-def z_distance(total_atoms, positions, species):
+def z_distance(lattice_matrix, total_atoms, positions, species):
     """Method 4: compute the z-axis distance between substrate top and adsorbent bottom.
 
     Prompts separately for the substrate atom group and the adsorbent atom group.
+    The whole structure is first rebuilt in one piece along c with unwrap()
+    (a and b unchanged; the largest gap along c is taken as the vacuum), so a
+    slab or adsorbent split across the cell boundary is handled.
     Finds the atom with the highest z-coordinate in the substrate and the atom
     with the lowest z-coordinate in the adsorbent, then reports their separation
     along the z-axis. Useful for measuring adsorption height or slab thickness.
@@ -789,17 +822,29 @@ def z_distance(total_atoms, positions, species):
 
     Parameters
     ----------
-    total_atoms : int, total number of atoms
-    positions   : (N, 3) ndarray, Cartesian atomic positions (Angstrom)
-    species     : list of str, element symbol for each atom
+    lattice_matrix : (3, 3) ndarray, Cartesian lattice vectors (Angstrom)
+    total_atoms    : int, total number of atoms
+    positions      : (N, 3) ndarray, Cartesian atomic positions (Angstrom)
+    species        : list of str, element symbol for each atom
     """
 
     print("Tip: this method can measure the thickness of your system.")
 
-    # Substrate: find the atom with the maximum z-coordinate
+    # Select the substrate and adsorbent groups
     substrate_index = select_index(total_atoms, species, f"\nSubstrate — input element-symbol and/or atom-indexes ({1:>3} to {total_atoms:>3})\n"
 "(Free-format input, e.g., 1 3 1-4 C H  — 'all' not allowed)", False)
 
+    adsorbent_index = select_index(total_atoms, species, f"\nAdsorbent — input element-symbol and/or atom-indexes ({1:>3} to {total_atoms:>3})\n"
+"(Free-format input, e.g., 1 3 1-4 C H  — 'all' not allowed)", False)
+
+    # Rebuild the whole structure in one piece along c (a and b unchanged): the largest
+    # gap along c is the vacuum, so a slab split across the cell boundary is handled
+    positions_direct = cartesian_to_direct(lattice_matrix, positions)
+    _, unwrapped = unwrap(positions_direct)
+    positions_direct[:, 2] = unwrapped[:, 2]
+    positions = positions_direct @ lattice_matrix
+
+    # Substrate: find the atom with the maximum z-coordinate
     if len(substrate_index) == 1:
         highest_substrate = positions[substrate_index[0]]
     else:
@@ -826,9 +871,6 @@ def z_distance(total_atoms, positions, species):
                     continue
 
     # Adsorbent: find the atom with the minimum z-coordinate
-    adsorbent_index = select_index(total_atoms, species, f"\nAdsorbent — input element-symbol and/or atom-indexes ({1:>3} to {total_atoms:>3})\n"
-"(Free-format input, e.g., 1 3 1-4 C H  — 'all' not allowed)", False)
-
     if len(adsorbent_index) == 1:
         lowest_adsorbent = positions[adsorbent_index[0]]
     else:
@@ -883,7 +925,7 @@ def main():
         print(f"        Atom indexes and labels below follow the regrouped order, not the input file.")
         print(f"        Regrouped structure written to: {mapped_file}")
 
-    
+
     image_offsets = compute_image_offsets(poscar["lattice_matrix"])
 
     print("""
@@ -905,7 +947,7 @@ Choices of calculating distance
             atom_molecule(poscar["lattice_matrix"], poscar["total_atoms"], mapping["positions_cartesian"], mapping["species"], labels, image_offsets)
             break
         elif method == '4':
-            z_distance(poscar["total_atoms"], mapping["positions_cartesian"], mapping["species"])
+            z_distance(poscar["lattice_matrix"], poscar["total_atoms"], mapping["positions_cartesian"], mapping["species"])
             break
         else:
             print("ERROR! Wrong choice")
