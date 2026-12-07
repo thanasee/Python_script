@@ -606,9 +606,10 @@ def rotate_sheet(positions_cartesian, degree):
 def unwrap(positions_direct):
     """Reconstruct a contiguous cluster by unwrapping periodic boundary conditions.
 
-    Shifts all atoms into the minimum-image frame relative to atom[0], so that
-    atoms split across a cell boundary are treated as geometrically contiguous.
-    Interatomic distances are preserved exactly.
+    Along each axis, the largest gap between atoms is taken as the empty space
+    (vacuum, or the space around a small group), and the atoms are made
+    contiguous across it. Works for any thickness smaller than the cell and
+    does not depend on atom order. Atom[0] keeps its original coordinate.
 
     Parameters
     ----------
@@ -621,10 +622,80 @@ def unwrap(positions_direct):
     """
 
     reference = np.copy(positions_direct[0])
-    delta = positions_direct - reference
-    delta -= np.round(delta)
+    unwrapped = np.empty_like(positions_direct)
+    for i in range(3):
+        frac = positions_direct[:, i] % 1.0
+        order = np.sort(frac)
+        gaps = np.diff(np.append(order, order[0] + 1.0))
+        bottom = order[(np.argmax(gaps) + 1) % len(order)]
+        unwrapped[:, i] = reference[i] + ((frac - bottom) % 1.0 - (frac[0] - bottom) % 1.0)
 
-    return reference, reference + delta
+    return reference, unwrapped
+
+
+def center_along_c(positions_direct):
+    """Move a monolayer along c so it sits in one piece in the middle of the cell.
+
+    The layer is rebuilt across the cell boundary with unwrap(), then shifted
+    along c only so the middle of its c range lands at 0.5. The a and b
+    coordinates are not changed. This keeps the layer thickness and the
+    highest/lowest atoms correct when the input layer is split across c.
+
+    Parameters
+    ----------
+    positions_direct : np.ndarray (N, 3) — fractional coordinates in [0, 1)
+
+    Returns
+    -------
+    np.ndarray (N, 3) — fractional coordinates in [0, 1), layer centered along c
+    """
+
+    _, unwrapped = unwrap(positions_direct)
+    c = unwrapped[:, 2]
+    new = np.copy(positions_direct)
+    new[:, 2] = (c - (c.max() + c.min()) / 2.0 + 0.5) % 1.0
+
+    return new
+
+
+def check_cell_height(lattice_matrix, species, positions_cartesian, second_positions_cartesian, flips):
+    """Warn if the cell is too short along c to hold the bilayer with real vacuum.
+
+    For every flip mode, the bilayer height is twice the layer thickness plus
+    the interlayer gap of the atoms that face each other. The vacuum left in
+    the cell must be larger than that gap; otherwise each layer also faces its
+    periodic image across a smaller gap, and the bilayer is no longer isolated.
+    One WARNING is printed for the smallest vacuum found.
+
+    Parameters
+    ----------
+    lattice_matrix             : np.ndarray (3, 3) — lattice vectors in Å
+    species                    : list[str]         — element symbols of the monolayer
+    positions_cartesian        : np.ndarray (N, 3) — monolayer Cartesian coordinates in Å
+    second_positions_cartesian : np.ndarray (N, 3) — unflipped second layer in Å
+    flips                      : list[tuple[str, str]] — (flip_mode, label) entries
+    """
+
+    normal = np.cross(lattice_matrix[0], lattice_matrix[1])
+    normal /= np.linalg.norm(normal)
+    cell_height = abs(lattice_matrix[2] @ normal)
+    thickness = np.max(positions_cartesian[:, 2]) - np.min(positions_cartesian[:, 2])
+
+    worst = None
+    for flip_mode, flip_label in flips:
+        flipped = flip_sheet(second_positions_cartesian, flip_mode)
+        gap = compute_interlayer_gap(species, positions_cartesian, species, flipped)
+        vacuum_left = cell_height - (2.0 * thickness + gap)
+        if vacuum_left <= gap and (worst is None or vacuum_left < worst[0]):
+            worst = (vacuum_left, gap, flip_label)
+
+    if worst is not None:
+        vacuum_left, gap, flip_label = worst
+        print(f"WARNING! Vacuum left in the bilayer cell is {vacuum_left:.4f} Å ({flip_label}), "
+              f"not larger than the interlayer gap ({gap:.4f} Å).")
+        print("         The cell is too short along c: each layer also faces its periodic image")
+        print("         across a smaller gap, and the bilayer may be drawn split across the cell.")
+        print("         Add vacuum to the monolayer first (e.g. vaspVacuum.py), then run again.")
 
 
 def center_sheet(positions_direct):
@@ -917,6 +988,9 @@ def main():
 
     working_dir = os.getcwd()
     monolayer = read_POSCAR(argv[1])
+    # Put the monolayer in one piece in the middle of the cell along c (a and b unchanged)
+    monolayer["positions_direct"] = center_along_c(monolayer["positions_direct"])
+    monolayer["positions_cartesian"] = direct_to_cartesian(monolayer["lattice_matrix"], monolayer["positions_direct"])
     _, second_positions_cartesian = build_second_layer(monolayer["species"], monolayer["positions_cartesian"])
 
     bilayer_elements = monolayer["elements"] + monolayer["elements"]
@@ -927,6 +1001,8 @@ def main():
     rotations = get_rotation_grid(lattice_type)
     flips     = get_flip_grid(lattice_type)
     total = len(flips) * len(rotations) * len(shifts)
+    check_cell_height(monolayer["lattice_matrix"], monolayer["species"], monolayer["positions_cartesian"],
+                      second_positions_cartesian, flips)
 
     place = len(str(total))
 
