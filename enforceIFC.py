@@ -9,6 +9,8 @@ from hiphive import ClusterSpace, ForceConstantPotential, enforce_rotational_sum
 from hiphive.force_constants import ForceConstants
 from hiphive.cutoffs import estimate_maximum_cutoff
 from hiphive.utilities import extract_parameters
+from hiphive.input_output.phonopy import read_phonopy_fc2 as read_fc2_array
+from hiphive.input_output.phonopy import write_phonopy_fc2 as write_fc2_array
 
 
 def usage():
@@ -41,7 +43,7 @@ def read_structure(filename):
     return read(filename)
 
 
-def build_cluster_space(primitive, supercell, cutoff_margin=0.01):
+def build_cluster_space(primitive, supercell, cutoff_margin=1e-3):
     """
     Build a cluster space for the given primitive and supercell structures.
 
@@ -52,8 +54,9 @@ def build_cluster_space(primitive, supercell, cutoff_margin=0.01):
     supercell : ase.Atoms
         Supercell structure used to estimate the maximum cutoff radius.
     cutoff_margin : float, optional
-        Margin subtracted from the maximum cutoff to avoid incomplete
-        neighbor shells at the boundary, in Angstrom. Default is 0.01.
+        Margin subtracted from the maximum cutoff, in Angstrom. Must be clearly
+        larger than hiPhive's symprec (1e-5): for even supercell dimensions a
+        neighbor shell lies exactly at the maximum cutoff. Default is 1e-3.
 
     Returns
     -------
@@ -65,14 +68,12 @@ def build_cluster_space(primitive, supercell, cutoff_margin=0.01):
     cluster_space = ClusterSpace(primitive, cutoffs)
     return cluster_space
 
-def read_phonopy_fc2(supercell, fc_file="FORCE_CONSTANTS", fc_format="text"):
+def read_phonopy_fc2(fc_file="FORCE_CONSTANTS", fc_format="text"):
     """
-    Read phonopy FC2 force constants from a file.
+    Read phonopy FC2 force constants from a file (full format only).
 
     Parameters
     ----------
-    supercell : ase.Atoms
-        Supercell structure corresponding to the force constants.
     fc_file : str, optional
         Path to the force constants file. Default is 'FORCE_CONSTANTS'.
     fc_format : str, optional
@@ -80,10 +81,14 @@ def read_phonopy_fc2(supercell, fc_file="FORCE_CONSTANTS", fc_format="text"):
 
     Returns
     -------
-    hiphive.force_constants.ForceConstants
-        Force constants object read from the file.
+    numpy.ndarray
+        Full force constants array of shape (N, N, 3, 3).
     """
-    return ForceConstants.read_phonopy(supercell, fc_file, format=fc_format)
+    fc2 = read_fc2_array(fc_file, format=fc_format)
+    if fc2.shape[0] != fc2.shape[1]:
+        print(f"ERROR! '{fc_file}' is in compact format; write full force constants (--full-fc) first.")
+        exit(1)
+    return fc2
 
 def project_fc2_to_parameters(force_constants, cluster_space):
     """
@@ -140,27 +145,27 @@ def parameters_to_force_constants(cluster_space, parameters, supercell):
 
     Returns
     -------
-    hiphive.force_constants.ForceConstants
-        Reconstructed force constants object.
+    numpy.ndarray
+        Full force constants array of shape (N, N, 3, 3).
     """
     fcp = ForceConstantPotential(cluster_space, parameters)
-    return fcp.get_force_constants(supercell)
+    return fcp.get_force_constants(supercell).get_fc_array(order=2)
 
 
-def write_phonopy_fc2(force_constants, fc_file, fc_format="text"):
+def write_phonopy_fc2(fc2, fc_file, fc_format="text"):
     """
     Write FC2 force constants to a phonopy-compatible file.
 
     Parameters
     ----------
-    force_constants : hiphive.force_constants.ForceConstants
-        Force constants object to write.
+    fc2 : numpy.ndarray
+        Full force constants array of shape (N, N, 3, 3).
     fc_file : str
         Path to the output file.
     fc_format : str, optional
         File format, either 'text' or 'hdf5'. Default is 'text'.
     """
-    force_constants.write_to_phonopy(fc_file, format=fc_format)
+    write_fc2_array(fc_file, fc2, format=fc_format)
 
 
 def run_command(command):
@@ -208,6 +213,9 @@ def main():
         input_fc_file = "FORCE_CONSTANTS"
         if not os.path.isfile(input_fc_file):
             if not os.path.isfile("phonopy_params.yaml"):
+                if not os.path.isfile("phonopy_disp.yaml"):
+                    print("ERROR! 'phonopy_disp.yaml' not found; cannot generate 'phonopy_params.yaml'.")
+                    exit(1)
                 if not os.path.isfile("vaspout-sposcar.h5"):
                     print("ERROR! 'vaspout-sposcar.h5' not found; cannot generate 'phonopy_params.yaml'.")
                     exit(1)
@@ -229,19 +237,22 @@ def main():
     )
     output_format = "hdf5" if output_fc_file.endswith(".hdf5") else "text"
 
-    cutoff_margin = 1e-5
+    cutoff_margin = 1e-3
     sum_rules = ("Huang", "Born-Huang")
     # ---------------------
 
     primitive = read_structure(primitive_file)
     supercell = read_structure(supercell_file)
 
+    fc2 = read_phonopy_fc2(input_fc_file, input_format)
     cluster_space = build_cluster_space(primitive, supercell, cutoff_margin)
-    force_constants = read_phonopy_fc2(supercell, input_fc_file, input_format)
+    force_constants = ForceConstants.from_arrays(supercell, fc2)
     parameters = project_fc2_to_parameters(force_constants, cluster_space)
     parameters_rot = apply_rotational_sum_rules(cluster_space, parameters, sum_rules)
-    force_constants_rot = parameters_to_force_constants(cluster_space, parameters_rot, supercell)
-    write_phonopy_fc2(force_constants_rot, output_fc_file, output_format)
+    # Add only the rotational correction, so pairs beyond the cutoff are kept
+    fc2_rot = fc2 + (parameters_to_force_constants(cluster_space, parameters_rot, supercell)
+                     - parameters_to_force_constants(cluster_space, parameters, supercell))
+    write_phonopy_fc2(fc2_rot, output_fc_file, output_format)
 
 
 if __name__ == "__main__":
