@@ -519,9 +519,10 @@ Input element-symbol and/or atom-indexes to choose ({1:>3} to {total_atoms:>3})
 def unwrap(positions_direct):
     """Reconstruct a contiguous cluster by unwrapping periodic boundary conditions.
 
-    Shifts all atoms into the minimum-image frame relative to atom[0], so that
-    atoms split across a cell boundary are treated as geometrically contiguous.
-    Interatomic distances are preserved exactly.
+    Along each axis, the largest gap between atoms is taken as the empty space
+    (vacuum, or the space around a small group), and the atoms are made
+    contiguous across it. Works for any thickness smaller than the cell and
+    does not depend on atom order. Atom[0] keeps its original coordinate.
 
     Parameters
     ----------
@@ -534,10 +535,15 @@ def unwrap(positions_direct):
     """
 
     reference = np.copy(positions_direct[0])
-    delta = positions_direct - reference
-    delta -= np.round(delta)
+    unwrapped = np.empty_like(positions_direct)
+    for i in range(3):
+        frac = positions_direct[:, i] % 1.0
+        order = np.sort(frac)
+        gaps = np.diff(np.append(order, order[0] + 1.0))
+        bottom = order[(np.argmax(gaps) + 1) % len(order)]
+        unwrapped[:, i] = reference[i] + ((frac - bottom) % 1.0 - (frac[0] - bottom) % 1.0)
 
-    return reference, reference + delta
+    return reference, unwrapped
 
 
 def input_direct(lattice_matrix):
@@ -787,8 +793,10 @@ def place_around(lattice_matrix_substrate, total_atoms_substrate, positions_subs
                  species_substrate, species_adsorbent, selective_dynamics, flags_adsorbent):
     """Place adsorbent copies symmetrically around one or more chosen substrate atoms.
 
-    For each target atom, number_adsorbent copies are distributed evenly at angle
-    intervals of 2π/number_adsorbent around it. The side (top/bottom) is detected
+    The user enters the number of target atoms and one radial distance, then for
+    each target chooses the atom, the number of copies, and the initial site. The
+    copies of a target are distributed evenly at angle intervals of 2π/copies
+    around it, starting from the initial site direction. The side (top/bottom) is detected
     from the target atom z relative to the substrate mean z; the user is prompted
     if the target lies within 0.01 Å of the mean. The adsorbent lowest atom (top)
     or highest atom (bottom) is aligned to the target atom z.
@@ -807,32 +815,13 @@ def place_around(lattice_matrix_substrate, total_atoms_substrate, positions_subs
     Returns
     -------
     dict with keys:
-        positions_adsorbent : np.ndarray (M*N*T, 3)
+        positions_adsorbent : np.ndarray (M*total, 3)
         species_adsorbent   : list[str]
         flags_adsorbent     : np.ndarray or None
         number_adsorbent    : int — total number of adsorbent copies placed
     """
 
     reference_adsorbent = np.mean(positions_adsorbent, axis=0)
-
-    # Input radial distance
-    while True:
-        delta = input("Enter radial distance from target atom (Angstrom): ")
-        if delta.lstrip('-').replace('.', '', 1).isdigit():
-            delta = float(delta)
-            break
-        print("Distance must be number")
-    auto_delta = (delta < 0.)
-
-    # Input number of adsorbents per target
-    while True:
-        try:
-            number_adsorbent = int(input("Enter number of adsorbents per target: "))
-            if number_adsorbent > 0:
-                break
-            print("Number of adsorbents per target must be positive integer")
-        except ValueError:
-            print("Invalid input! Please enter a number.")
 
     # Input number of target atoms
     while True:
@@ -844,8 +833,17 @@ def place_around(lattice_matrix_substrate, total_atoms_substrate, positions_subs
         except ValueError:
             print("Invalid input! Please enter a number.")
 
-    angle_step = 2 * np.pi / number_adsorbent
+    # Input radial distance (shared by all targets; negative = auto from vdW radii)
+    while True:
+        delta = input("Enter radial distance from target atom (Angstrom): ")
+        if delta.lstrip('-').replace('.', '', 1).isdigit():
+            delta = float(delta)
+            break
+        print("Distance must be number")
+    auto_delta = (delta < 0.)
+
     z_mean = np.mean(positions_substrate[:, 2])
+    total_adsorbent = 0
 
     new_positions_adsorbent = []
     new_species_adsorbent = []
@@ -864,6 +862,18 @@ def place_around(lattice_matrix_substrate, total_atoms_substrate, positions_subs
             except ValueError:
                 print("Invalid input! Please enter a number.")
         target_center = positions_substrate[target_atom, :]
+
+        # Input number of adsorbents around this target
+        while True:
+            try:
+                number_adsorbent = int(input(f"Enter number of adsorbents around target {t+1:>2}: "))
+                if number_adsorbent > 0:
+                    break
+                print("Number of adsorbents must be positive integer")
+            except ValueError:
+                print("Invalid input! Please enter a number.")
+        angle_step = 2 * np.pi / number_adsorbent
+        total_adsorbent += number_adsorbent
 
         # Detect side from substrate mean z; prompt if target lies in the mean plane
         if target_center[2] > z_mean + 1e-2:
@@ -901,8 +911,12 @@ Choices of define initial adsorption site of target {t+1:>2}
             else:
                 print("ERROR!! Choose again")
 
-        # Compute initial displacement direction
+        # Compute initial displacement direction, by minimum image across the a/b edges
         xy_distance = target_initial[:2] - target_center[:2]
+        inplane = lattice_matrix_substrate[:2, :2]
+        xy_direct = xy_distance @ np.linalg.inv(inplane)
+        xy_direct -= np.round(xy_direct)
+        xy_distance = xy_direct @ inplane
         norm = np.linalg.norm(xy_distance)
         if norm == 0:
             print("ERROR! Initial site cannot be the same as the target atom.")
@@ -935,7 +949,7 @@ Choices of define initial adsorption site of target {t+1:>2}
     return {"positions_adsorbent": np.vstack(new_positions_adsorbent),
             "species_adsorbent":   new_species_adsorbent,
             "flags_adsorbent":     np.vstack(new_flags_adsorbent) if selective_dynamics else None,
-            "number_adsorbent":    number_adsorbent * number_targets}
+            "number_adsorbent":    total_adsorbent}
 
 
 def rotation_matrix(i, angle_step):
@@ -1021,6 +1035,14 @@ def main():
 
     substrate = read_POSCAR(argv[1])
     adsorbent = read_POSCAR(argv[2])
+
+    # Rebuild the substrate and adsorbent as one piece each, in case either crosses
+    # its cell boundary (so "highest/lowest atom" and the molecule shape are correct).
+    # Use @ lattice_matrix, not direct_to_cartesian(), which would wrap them again.
+    _, substrate_direct = unwrap(substrate["positions_direct"])
+    substrate["positions_cartesian"] = substrate_direct @ substrate["lattice_matrix"]
+    _, adsorbent_direct = unwrap(adsorbent["positions_direct"])
+    adsorbent["positions_cartesian"] = adsorbent_direct @ adsorbent["lattice_matrix"]
 
     # Resolve Selective Dynamics flags
     selective_dynamics_substrate = substrate["selective_dynamics"]
