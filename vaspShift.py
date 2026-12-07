@@ -422,9 +422,10 @@ def write_POSCAR(filepath, lattice_matrix, elements, atom_counts, positions_cart
 def unwrap(positions_direct):
     """Reconstruct a contiguous cluster by unwrapping periodic boundary conditions.
 
-    Shifts all atoms into the minimum-image frame relative to atom[0], so that
-    atoms split across a cell boundary are treated as geometrically contiguous.
-    Interatomic distances are preserved exactly.
+    Along each axis, the largest gap between atoms is taken as the empty space
+    (vacuum, or the space around a small group), and the atoms are made
+    contiguous across it. Works for any thickness smaller than the cell and
+    does not depend on atom order. Atom[0] keeps its original coordinate.
 
     Parameters
     ----------
@@ -437,10 +438,15 @@ def unwrap(positions_direct):
     """
 
     reference = np.copy(positions_direct[0])
-    delta = positions_direct - reference
-    delta -= np.round(delta)
+    unwrapped = np.empty_like(positions_direct)
+    for i in range(3):
+        frac = positions_direct[:, i] % 1.0
+        order = np.sort(frac)
+        gaps = np.diff(np.append(order, order[0] + 1.0))
+        bottom = order[(np.argmax(gaps) + 1) % len(order)]
+        unwrapped[:, i] = reference[i] + ((frac - bottom) % 1.0 - (frac[0] - bottom) % 1.0)
 
-    return reference, reference + delta
+    return reference, unwrapped
 
 
 def get_direction(prompt):
@@ -678,15 +684,11 @@ def shift_special(total_atoms, positions_direct, species):
     adsorbent_atoms = select_index(total_atoms, species, prompt=f"""
 Input element-symbol and/or atom-indexes of adsorbent ({1:>3} to {total_atoms:>3})
 (Free-format input, e.g., 1 3 1-4 C H all)""")
-    # Unwrap around the first adsorbate atom
-    ref_ads = np.copy(positions_direct[adsorbent_atoms[0]])
-    delta = positions_direct - ref_ads
-    delta -= np.round(delta)
-    unwrapped = ref_ads + delta
-    center = np.mean(unwrapped[adsorbent_atoms], axis=0)
-    new = np.copy(unwrapped)
-    new[:, :2] = unwrapped[:, :2] - center[:2] + 0.5
-    new[:, 2]  = unwrapped[:, 2]
+    # Unwrap only the adsorbate to get its centroid; all atoms shift rigidly in ab
+    _, unwrapped = unwrap(positions_direct[adsorbent_atoms])
+    center = np.mean(unwrapped, axis=0)
+    new = np.copy(positions_direct)
+    new[:, :2] = positions_direct[:, :2] - center[:2] + 0.5
 
     return new % 1.0
 
