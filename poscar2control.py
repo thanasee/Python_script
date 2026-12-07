@@ -229,10 +229,10 @@ def cartesian_to_direct(lattice_matrix, positions_cartesian):
 def get_vacuum_index():
     """
     Prompt the user to specify whether the system is a 2D material.
- 
+
     If 2D, asks for the vacuum direction (a, b, or c) and returns the
     corresponding axis index. If 3D, returns None.
- 
+
     Returns
     -------
     int or None
@@ -257,9 +257,10 @@ def get_vacuum_index():
 def unwrap(positions_direct):
     """Reconstruct a contiguous cluster by unwrapping periodic boundary conditions.
 
-    Shifts all atoms into the minimum-image frame relative to atom[0], so that
-    atoms split across a cell boundary are treated as geometrically contiguous.
-    Interatomic distances are preserved exactly.
+    Along each axis, the largest gap between atoms is taken as the empty space
+    (vacuum, or the space around a small group), and the atoms are made
+    contiguous across it. Works for any thickness smaller than the cell and
+    does not depend on atom order. Atom[0] keeps its original coordinate.
 
     Parameters
     ----------
@@ -270,12 +271,17 @@ def unwrap(positions_direct):
     reference : np.ndarray (3,)   — fractional coordinate of atom[0]
     unwrapped : np.ndarray (N, 3) — unwrapped fractional coordinates
     """
-    
+
     reference = np.copy(positions_direct[0])
-    delta = positions_direct - reference
-    delta -= np.round(delta)
-    
-    return reference, reference + delta
+    unwrapped = np.empty_like(positions_direct)
+    for i in range(3):
+        frac = positions_direct[:, i] % 1.0
+        order = np.sort(frac)
+        gaps = np.diff(np.append(order, order[0] + 1.0))
+        bottom = order[(np.argmax(gaps) + 1) % len(order)]
+        unwrapped[:, i] = reference[i] + ((frac - bottom) % 1.0 - (frac[0] - bottom) % 1.0)
+
+    return reference, unwrapped
 
 
 def shift_sheet(positions_direct, vacuum):
@@ -295,14 +301,14 @@ def shift_sheet(positions_direct, vacuum):
     -------
     np.ndarray (N, 3) — shifted fractional coordinates in [0, 1)
     """
-    
+
     reference, unwrapped = unwrap(positions_direct)
     center = np.mean(unwrapped, axis=0)
     periodic = [i for i in range(3) if i != vacuum]
     new = np.copy(unwrapped)
     new[:, periodic] = unwrapped[:, periodic] - reference[periodic]
     new[:, vacuum]   = unwrapped[:, vacuum] - center[vacuum] + 0.5
-    
+
     return new % 1.0
 
 
@@ -327,25 +333,25 @@ VDW_RADIUS = {
 
 def compute_2d_thickness(lattice_matrix, species, positions_cartesian, vac_idx):
     """Compute the effective 2D layer thickness using Alvarez vdW radii.
- 
+
     Atomic positions are projected onto the unit normal of the ab-plane to
     correctly handle non-orthogonal cells where the c vector is tilted.
     The renormalization factor accounts for this tilt.
- 
+
     Thickness formula:
         t_eff = z_range + r_vdW_top + r_vdW_bottom
- 
+
     Renormalization factor:
         factor_2d = (c · n̂) / t_eff
         where n̂ = (a × b) / |a × b|  (unit normal to the ab-plane)
- 
+
     Parameters
     ----------
     lattice_matrix      : ndarray, shape (3, 3) — row vectors of the lattice in Å
     species             : list of str, element symbol per atom
     positions_cartesian : ndarray, shape (N, 3) — Cartesian coordinates in Å
     vac_idx            : int, axis index of vacuum direction (0, 1, or 2)
- 
+
     Returns
     -------
     factor_2d : float, renormalization factor to convert 3D to effective 2D properties
@@ -354,33 +360,33 @@ def compute_2d_thickness(lattice_matrix, species, positions_cartesian, vac_idx):
     z_range    : float, atomic span along the normal in Å (max - min of projected positions)
     projected  : ndarray, shape (N,), atomic positions projected onto the normal in Å
     """
- 
+
     # Unit normal to the ab-plane
     in_plane = [i for i in range(3) if i != vac_idx]
     area_vector = np.cross(lattice_matrix[in_plane[0]], lattice_matrix[in_plane[1]])
     vector_n    = area_vector / np.linalg.norm(area_vector)
- 
+
     # Projection of c onto the normal (scalar thickness of the periodic cell)
     c_proj = np.abs(lattice_matrix[vac_idx] @ vector_n)
- 
+
     # Project all atomic positions onto the normal
     projected = positions_cartesian @ vector_n
- 
+
     # Identify outermost atoms
     idx_top = np.argmax(projected)
     idx_bot = np.argmin(projected)
     z_range = projected[idx_top] - projected[idx_bot]
- 
+
     # vdW radii; fall back to 2.00 Å if element not in table
     for element in dict.fromkeys((species[idx_top], species[idx_bot])):
         if element not in VDW_RADIUS:
             print(f"REMIND! No Alvarez vdW radius for {element}. Using 2.00 Angstrom.")
     r_top = VDW_RADIUS.get(species[idx_top], 2.00)
     r_bot = VDW_RADIUS.get(species[idx_bot], 2.00)
- 
+
     t_eff     = z_range + r_top + r_bot
     factor_2d = c_proj / t_eff
- 
+
     return factor_2d, t_eff, c_proj, z_range, projected
 
 
@@ -391,8 +397,9 @@ def get_vacuum_thickness(lattice_matrix, species, positions_cartesian, positions
     Computes the effective 2D layer thickness (vdW-corrected) and offers
     it as the default new cell length along vac_idx. Rescales the lattice
     vector and atomic positions (already centered at 0.5 by shift_sheet)
-    accordingly. Rejects any target thickness smaller than the atomic span,
-    which would cause atoms to overlap across the periodic boundary.
+    accordingly. The thickness must be larger than the atomic span; a value
+    equal to or smaller than the span leaves no vacuum, so atoms would touch or
+    overlap across the periodic boundary. Invalid values are asked for again.
 
     Parameters
     ----------
@@ -416,23 +423,24 @@ def get_vacuum_thickness(lattice_matrix, species, positions_cartesian, positions
         choice = input("Use effective thickness as new cell thickness? (Y/N): ").strip().lower()
         if choice.startswith('y'):
             new_length = t_eff
-            if new_length >= z_range:
+            if new_length > z_range + 1e-4:
                 break
             else:
                 print(f"ERROR! Effective thickness ({new_length:.6f} Å) is not "
-                      f"greater than or equal to the atomic span ({z_range:.6f} Å).")
+                      f"larger than the atomic span ({z_range:.6f} Å).")
                 print("Please enter a custom value instead.")
                 choice = 'n'  # fall through to manual entry below
 
         if choice.startswith('n'):
+            print(f"REMIND! The cell thickness must be larger than the atomic span ({z_range:.6f} Å).")
             while True:
                 try:
                     new_length = float(input("Enter target cell thickness in Angstrom: "))
-                    if new_length >= z_range:
+                    if new_length > z_range + 1e-4:   # tolerance: span carries float error
                         break
                     else:
                         print(f"ERROR! Target thickness ({new_length:.6f} Å) must be "
-                              f"greater than or equal to the atomic span ({z_range:.6f} Å).")
+                              f"larger than the atomic span ({z_range:.6f} Å). Try again.")
                 except ValueError:
                     print("Invalid input. Please enter a number.")
             break
@@ -450,24 +458,24 @@ def get_vacuum_thickness(lattice_matrix, species, positions_cartesian, positions
 
     return new_lattice_matrix, new_positions_direct
 
- 
+
 def get_ngrid(reciprocal_matrix, index):
     """
     Prompt the user for a q-point spacing and compute the q-point mesh.
- 
+
     The mesh size along each reciprocal direction is computed as:
         n_i = round(|b_i| / (spacing * 2π))
     where |b_i| is the length of the i-th reciprocal lattice vector in
     units of 2π/Å and spacing is in units of 2π/Å.
     The vacuum direction (if any) is forced to 1.
- 
+
     Parameters
     ----------
     reciprocal_matrix : ndarray (3, 3), reciprocal lattice vectors as rows
                         in units of 2π/Å
     index             : int or None, axis index of the vacuum direction,
                         or None for 3D
- 
+
     Returns
     -------
     ngrid : list of int, q-point mesh size [n1, n2, n3]
@@ -489,16 +497,16 @@ def get_ngrid(reciprocal_matrix, index):
                 print("Spacing must be positive.")
         except ValueError:
             print("Invalid input. Please enter a number.")
- 
- 
+
+
 def get_supercell_matrix():
     """
     Prompt the user for a supercell matrix used in the force constant calculation.
- 
+
     Expects 3 positive integers corresponding to the supercell expansion
     along each lattice direction, matching the supercell used in VASP
     for the force constant calculation.
- 
+
     Returns
     -------
     supercell_matrix : str, space-separated integers e.g. "4 4 4"
@@ -513,18 +521,18 @@ def get_supercell_matrix():
                 print("Input must be 3 components and positive integers!")
         except ValueError:
             print("Invalid input. Please enter integer numbers separated by spaces.")
- 
- 
+
+
 def get_phonon_flags():
     """
     Prompt the user for the phonon process order and generate the
     corresponding ShengBTE &flags namelist block.
- 
+
     For 3-phonon: sets convergence=.true. and nthreads=-1 (use all threads).
     For 4-phonon: asks for CPU or GPU parallelization. CPU sets
     convergence=.true., GPU sets convergence=.false. (iterative solver
     not supported on GPU).
- 
+
     Returns
     -------
     str : the closing portion of the &flags namelist block including &end
@@ -559,18 +567,18 @@ def get_phonon_flags():
         except ValueError:
             print("Invalid input. Please enter integer numbers.")
 
- 
+
 def write_CONTROL(filepath, lattice_matrix, species, positions_direct,
                   ngrid, supercell_matrix, phonon_flags):
     """
     Write the ShengBTE CONTROL file in Fortran namelist format.
- 
+
     Constructs the &allocations, &crystal, &parameters, and &flags
     namelists and writes them to the specified file. The lattice factor
     lfactor is set to 0.1 to convert Angstrom to nanometers as required
     by ShengBTE. Elements are the unique species in first-appearance order;
     atom order is kept so types/positions match the force constant files.
- 
+
     Parameters
     ----------
     filepath         : str, output file path
@@ -585,7 +593,7 @@ def write_CONTROL(filepath, lattice_matrix, species, positions_direct,
     total_atoms = len(species)
     elements_str = " ".join([f'"{element}"' for element in elements])
     types = " ".join([str(elements.index(s) + 1) for s in species])
- 
+
     control = "&allocations"
     control += f"""\n        nelements= {len(elements)},
         natoms= {total_atoms},
@@ -594,18 +602,18 @@ def write_CONTROL(filepath, lattice_matrix, species, positions_direct,
 &crystal
         lfactor={.1:.16f},
 """
- 
+
     for i, vec in enumerate(lattice_matrix, 1):
         control += f"        lattvec(:,{i})= {vec[0]:.16f}  {vec[1]:.16f}  {vec[2]:.16f},\n"
- 
+
     control += f"""        elements= {elements_str}
         types= {types},
 """
- 
+
     for i, position in enumerate(positions_direct, 1):
         comma = "," if i < total_atoms else ""
         control += f"        positions(:,{i})= {position[0]:.16f}  {position[1]:.16f}  {position[2]:.16f}{comma}\n"
- 
+
     control += f"""        scell(:)= {supercell_matrix}
 &end
 &parameters
@@ -620,18 +628,18 @@ def write_CONTROL(filepath, lattice_matrix, species, positions_direct,
         onlyharmonic=.false.
 """
     control += phonon_flags
- 
+
     with open(filepath, 'w') as o:
         o.write(control)
- 
- 
+
+
 def main():
     """
     Parses arguments, reads the POSCAR, collects user inputs interactively, and writes the CONTROL file.
     """
     if '-h' in argv or '--help' in argv or len(argv) != 2:
         usage()
- 
+
     poscar = read_POSCAR(argv[1])
     vac_idx = get_vacuum_index()
 
@@ -642,18 +650,18 @@ def main():
     else:
         new_lattice_matrix = poscar["lattice_matrix"]
         new_positions_direct = poscar["positions_direct"]
- 
+
     reciprocal_matrix = 2. * np.pi * np.linalg.inv(new_lattice_matrix).T
     ngrid = get_ngrid(reciprocal_matrix, vac_idx)
     supercell_matrix = get_supercell_matrix()
     phonon_flags = get_phonon_flags()
- 
+
     output_file = "CONTROL.initial"
     write_CONTROL(output_file, new_lattice_matrix, poscar["species"],
                   new_positions_direct, ngrid, supercell_matrix, phonon_flags)
- 
+
     print(f"Written: {output_file}")
- 
- 
+
+
 if __name__ == "__main__":
     main()
