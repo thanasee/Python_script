@@ -493,9 +493,10 @@ Input element-symbol and/or atom-indexes to choose ({1:>3} to {total_atoms:>3})
 def unwrap(positions_direct):
     """Reconstruct a contiguous cluster by unwrapping periodic boundary conditions.
 
-    Shifts all atoms into the minimum-image frame relative to atom[0], so that
-    atoms split across a cell boundary are treated as geometrically contiguous.
-    Interatomic distances are preserved exactly.
+    Along each axis, the largest gap between atoms is taken as the empty space
+    (vacuum, or the space around a small group), and the atoms are made
+    contiguous across it. Works for any thickness smaller than the cell and
+    does not depend on atom order. Atom[0] keeps its original coordinate.
 
     Parameters
     ----------
@@ -508,10 +509,15 @@ def unwrap(positions_direct):
     """
 
     reference = np.copy(positions_direct[0])
-    delta = positions_direct - reference
-    delta -= np.round(delta)
+    unwrapped = np.empty_like(positions_direct)
+    for i in range(3):
+        frac = positions_direct[:, i] % 1.0
+        order = np.sort(frac)
+        gaps = np.diff(np.append(order, order[0] + 1.0))
+        bottom = order[(np.argmax(gaps) + 1) % len(order)]
+        unwrapped[:, i] = reference[i] + ((frac - bottom) % 1.0 - (frac[0] - bottom) % 1.0)
 
-    return reference, reference + delta
+    return reference, unwrapped
 
 
 def move_atoms(lattice_matrix, total_atoms, positions_cartesian, species):
