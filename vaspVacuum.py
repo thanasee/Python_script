@@ -610,7 +610,22 @@ def rebuild_vacuum(lattice_matrix, positions_direct):
     shift_positions_direct = shift_sheet(positions_direct, axis)
     shift_positions_cartesian = direct_to_cartesian(lattice_matrix, shift_positions_direct)
     rebuilt_length = shift_positions_cartesian @ normal
-    new_length = ((rebuilt_length.max() - rebuilt_length.min()) + vacuum) / (unit_vector @ normal)
+    thickness = rebuilt_length.max() - rebuilt_length.min()
+
+    # The vacuum must stay the largest gap along this direction; otherwise the
+    # slab and every later unwrap would treat an inner layer spacing as vacuum
+    if thickness + vacuum < 1e-6:
+        print("ERROR! Slab thickness and vacuum are both zero; the cell would have no height.")
+        exit(1)
+    layer_spacing = np.max(np.diff(np.sort(rebuilt_length)), initial=0.0)
+    if vacuum <= layer_spacing + 1e-4:
+        print(f"WARNING! Vacuum of {vacuum:.4f} Å is not larger than the largest layer spacing "
+              f"inside the slab ({layer_spacing:.4f} Å).")
+        print("         The structure stays periodic and correct, but the slab is drawn split")
+        print("         across the cell boundary, and scripts that look for the vacuum")
+        print("         (e.g. vaspShift.py, vaspVacuum.py) will take that layer spacing as the vacuum.")
+
+    new_length = (thickness + vacuum) / (unit_vector @ normal)
 
     new_lattice_matrix = lattice_matrix.copy()
     new_lattice_matrix[axis] = unit_vector * new_length
