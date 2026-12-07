@@ -209,7 +209,7 @@ Usage: poscar2control.py <POSCAR>
 ```
 
 **Interactive prompts:**
-1. 2D material (Y/N). If yes: vacuum direction (a/b/c). The sheet is recentred at 0.5 along the vacuum direction (periodic directions shifted to origin), then the vacuum lattice vector is shrunk so its projection on the layer normal equals t<sub>eff</sub> (atomic span along the normal plus the Alvarez vdW radii of the two outermost atoms), or a user-entered thickness (must be ≥ the atomic span).
+1. 2D material (Y/N). If yes: vacuum direction (a/b/c). The sheet is recentred at 0.5 along the vacuum direction (periodic directions shifted to origin), then the vacuum lattice vector is shrunk so its projection on the layer normal equals t<sub>eff</sub> (atomic span along the normal plus the Alvarez vdW radii of the two outermost atoms), or a user-entered thickness. The thickness must be larger than the atomic span: a `REMIND!` shows the span before a custom value is entered, and the prompt repeats until the value passes.
 2. q-point spacing (2π/Å) → `ngrid`: n_i = round(|b_i| / (2π × spacing)), minimum 1; the vacuum direction is set to 1.
 3. Supercell matrix (3 positive integers) → `scell`; must match the supercell used for the force constants.
 4. Phonon process order: 3 → `convergence=.true.`, `nthreads=-1`; 4 → CPU (`convergence` and `four_phonon_iteration` = `.true.`) or GPU (both `.false.`), with `four_phonon=.true.`.
@@ -279,7 +279,7 @@ Usage: calDistance.py <POSCAR>
 **Mode 3 — atom to molecule:** Distance from a selected atom to the geometric centroid of a user-defined group of atoms. The group is unwrapped across periodic boundaries before averaging, so molecules split across the cell edge are handled correctly.
 - **Output:** `distance-atom-molecule.dat`
 
-**Mode 4 — z-axis separation:** Separation along the z-axis between the highest atom in a substrate group and the lowest atom in an adsorbent group. Useful for measuring adsorption height or slab thickness. Output printed to stdout only.
+**Mode 4 — z-axis separation:** Separation along the z-axis between the highest atom in a substrate group and the lowest atom in an adsorbent group. Useful for measuring adsorption height or slab thickness. The whole structure is first rebuilt in one piece along c (the largest gap along c is taken as the vacuum), so a slab or adsorbent split across the cell boundary is handled. Both groups are selected first; if several atoms share the highest (substrate) or lowest (adsorbent) z, the atom is then asked for. Output printed to stdout only.
 
 Modes 1 and 2, and the reference atom in mode 3, take a single atom index. The molecule group in mode 3 and the substrate/adsorbent groups in mode 4 use free-format selection by index, range (e.g., `1-4`), or element symbol; `all` is accepted in mode 3 but not in mode 4.
 
@@ -441,7 +441,7 @@ Usage: vaspDefect.py <input POSCAR> <output POSCAR>
 
 **Defect type 3 — Interstitial:** Inserts one new atom at a user-defined site. Two site modes: (1) mean fractional coordinate of ≥2 selected atoms with PBC unwrapping; (2) manual fractional (a, b, c) input. The new atom is inserted after the last atom of matching species, or appended if the element is new. Default Selective Dynamics flag: T T T.
 
-**Defect type 4 — Displacement:** Moves selected atoms to a new XY position while keeping their Z coordinate (the same as keeping fractional c only when a and b lie in the xy-plane). Atoms eligible for displacement are auto-detected as those above a threshold Z, where the threshold is the midpoint of the largest gap in sorted Cartesian Z values. The target XY is defined by: (1) centroid of selected reference atoms with PBC unwrapping (1 atom = on-top, 2+ atoms = center); or (2) manual fractional (a, b) input. A single displaced atom is moved directly to the target XY; multiple atoms receive a rigid XY shift so their centroid lands at the target.
+**Defect type 4 — Displacement:** Moves selected atoms to a new XY position while keeping their Z coordinate (the same as keeping fractional c only when a and b lie in the xy-plane). Atoms eligible for displacement are auto-detected as those above a threshold Z, where the threshold is the midpoint of the largest gap in sorted Cartesian Z values. For this detection the structure is first rebuilt in one piece along c, so a slab split across the cell boundary is handled. The target XY is defined by: (1) centroid of selected reference atoms with PBC unwrapping (1 atom = on-top, 2+ atoms = center); or (2) manual fractional (a, b) input. A single displaced atom is moved directly to the target XY; multiple atoms receive a rigid XY shift so their centroid lands at the target.
 
 ---
 
@@ -453,7 +453,7 @@ Shifts atomic positions in a VASP POSCAR to a standardized reference frame. The 
 Usage: vaspShift.py <POSCAR> <output POSCAR>
 ```
 
-All modes first unwrap atoms across periodic boundaries to compute a geometrically correct centroid before shifting.
+Modes 0, 1, 2 and 4 first unwrap the atoms (mode 4: the adsorbate only) across periodic boundaries to compute a geometrically correct centroid before shifting, so a structure of any thickness smaller than the cell is handled.
 
 - **Mode 0 — 0D molecule:** centroid shifted to cell center (0.5, 0.5, 0.5)
 - **Mode 1 — 1D nanowire:** extend direction shifted to origin; transverse directions centered at 0.5. User selects the extend direction (a/b/c)
@@ -473,7 +473,7 @@ Usage: vaspVacuum.py <POSCAR> <output POSCAR>
 
 - **Mode 1 — Add vacuum:** Grows the chosen lattice vector's length by an entered thickness (Å), preserving its direction; the other two vectors are unchanged. Vacuum is added on top of whatever already exists.
 
-- **Mode 2 — Rebuild vacuum:** Resets the total vacuum along the chosen direction to an entered thickness, discarding whatever vacuum already exists. Slab thickness and vacuum are measured along the normal of the plane spanned by the other two vectors, so the entered value is the perpendicular vacuum even for a tilted vector; the vector keeps its direction and is resized to (slab thickness + entered vacuum) along that normal.
+- **Mode 2 — Rebuild vacuum:** Resets the total vacuum along the chosen direction to an entered thickness, discarding whatever vacuum already exists. Slab thickness and vacuum are measured along the normal of the plane spanned by the other two vectors, so the entered value is the perpendicular vacuum even for a tilted vector; the vector keeps its direction and is resized to (slab thickness + entered vacuum) along that normal. If the entered vacuum is not larger than the largest layer spacing inside the slab, a `WARNING!` is printed: the structure stays correct, but the slab is drawn split across the cell boundary and later scripts would take that layer spacing as the vacuum. A slab with no thickness (a flat sheet) and zero vacuum stops with an `ERROR!`.
 
 **Output:** One VASP5-format POSCAR with Direct coordinates.
 
@@ -502,7 +502,7 @@ The rotation axis is x, y, z, or a custom Cartesian vector; the angle is entered
 - **Molecules:** all atoms are rotated about a pivot set to the geometric center (unweighted mean of atomic positions), the center of mass (mass-weighted mean), a specific atom, or a custom point entered in Direct (fractional) coordinates.
 - **2D/3D materials:** only the selected atoms (free-format selection) are rotated about their own geometric center or center of mass; all other atoms stay fixed.
 
-The rotated atoms are unwrapped across periodic boundaries (minimum-image convention) before the pivot is computed, so a molecule or group split across the cell edge stays intact. With a custom pivot, the molecule is rotated from its periodic image nearest that point. Atomic masses are IUPAC standard atomic weights (most stable isotope for elements without one).
+The rotated atoms are unwrapped across periodic boundaries before the pivot is computed, so a molecule or group split across the cell edge stays intact, whatever its size. With a custom pivot, the molecule is rotated from its periodic image nearest that point. Atomic masses are IUPAC standard atomic weights (most stable isotope for elements without one).
 
 ---
 
@@ -559,7 +559,7 @@ The script detects the 2D Bravais lattice type (hexagonal, square, rectangular, 
 - **Rotations** (in-plane, about the layer centroid): hexagonal R<sub>0</sub>/R<sub>60</sub>/R<sub>120</sub>/R<sub>180</sub>; square R<sub>0</sub>/R<sub>90</sub>/R<sub>180</sub>; rectangular and oblique R<sub>0</sub>/R<sub>180</sub>
 - **Flips:** hexagonal and oblique F<sub>0</sub>/F<sub>z</sub>; square F<sub>0</sub>/F<sub>z</sub>/F<sub>x</sub>/F<sub>xy</sub>; rectangular F<sub>0</sub>/F<sub>z</sub>/F<sub>x</sub>/F<sub>y</sub>/F<sub>xy</sub>
 
-**Interlayer gap:** Computed from the sum of the Alvarez van der Waals radii of the two atoms facing each other across the interface (highest-z atom of the bottom layer, lowest-z atom of the top layer). It is recomputed after each flip, so a z-flipped Janus layer (e.g. MoSSe) gets the gap of its new facing pair. The bilayer is centered at 0.5 along c. The element order of the combined bilayer is prompted once (empty input keeps the input order).
+**Interlayer gap:** Computed from the sum of the Alvarez van der Waals radii of the two atoms facing each other across the interface (highest-z atom of the bottom layer, lowest-z atom of the top layer). It is recomputed after each flip, so a z-flipped Janus layer (e.g. MoSSe) gets the gap of its new facing pair. The input monolayer is first moved along c (a and b unchanged) so it sits in one piece in the middle of the cell; a monolayer split across the cell boundary is handled. The bilayer is centered at 0.5 along c. If the vacuum left in the cell (cell height − 2 × layer thickness − gap) is not larger than the gap, a `WARNING!` suggests adding vacuum to the monolayer first (e.g. with `vaspVacuum.py`). The element order of the combined bilayer is prompted once (empty input keeps the input order).
 
 **Output:** One POSCAR per configuration in `<i>_<flip>_<rot>_<stack>/POSCAR` (index zero-padded, e.g. `01_F0_R0_AA`), plus `STACK_LIST.dat` listing each configuration's index, flip, rotation, stacking label, fractional shift, and directory path.
 
@@ -586,7 +586,7 @@ Providing one POSCAR builds a homobilayer (both layers identical); providing two
 
 **Candidate selection and generation:** The candidate table is displayed interactively; selection accepts individual indices, `'all'`, or `'none'`. For each selected candidate, one POSCAR is written per high-symmetry stacking configuration (lattice-type-dependent shift grid: hexagonal, square, rectangular, or oblique), to `<index>_<theta>_<atoms>/<shift_no>_<stacking_label>/POSCAR`, where `<index>` is the candidate number in the table and in `TWIST_LIST.dat` (zero-padded).
 
-**Interlayer gap:** Computed from the sum of the Alvarez van der Waals radii of the two atoms facing each other across the interface (highest-z atom of the bottom layer, lowest-z atom of the top layer).
+**Interlayer gap:** Computed from the sum of the Alvarez van der Waals radii of the two atoms facing each other across the interface (highest-z atom of the bottom layer, lowest-z atom of the top layer). Both monolayers are first moved along c (a and b unchanged) so each sits in one piece in the middle of its cell; a monolayer split across the cell boundary is handled, and the `TWIST_LIST.dat` match check (in-plane only) is unaffected. The bilayer uses the bottom cell's c vector; if the vacuum left (cell height − both layer thicknesses − gap) is not larger than the gap, a `WARNING!` suggests adding vacuum to the bottom POSCAR first.
 
 **Strain metric:** Lagrangian finite strain computed via metric-tensor Cholesky decomposition, used as a hard filter for heterobilayer candidates and a zero-sanity-check for homobilayer (CSL) candidates.
 
@@ -595,15 +595,15 @@ Providing one POSCAR builds a homobilayer (both layers identical); providing two
 #### `vaspAdsorb.py`
 **Inspired by:** [Aroon Ananchuensook](https://scholar.google.com/citations?user=6mmg4mUAAAAJ)
 
-Combines a substrate and an adsorbent POSCAR into a single POSCAR for adsorption DFT calculations. Supports placing multiple adsorbent copies simultaneously. After selecting a placement mode, the user specifies the number of copies and the separation distance (Å).
+Combines a substrate and an adsorbent POSCAR into a single POSCAR for adsorption DFT calculations. Supports placing multiple adsorbent copies simultaneously. The substrate and the adsorbent are each rebuilt in one piece across periodic boundaries right after reading, so an adsorbent molecule split across its own cell edge keeps its shape, and a substrate split across c has the correct highest/lowest atoms.
 
 ```
 Usage: vaspAdsorb.py <substrate POSCAR> <adsorbent POSCAR> <output POSCAR>
 ```
 
-**Mode 1 — on top of a specific site:** Places each adsorbent copy above a user-defined target point on the substrate. For each copy, the user selects: (a) the placement side (top or bottom); (b) the substrate reference height (highest atom, a selected atom, or average height); (c) the adsorbent anchor point (centroid or a specific/lowest atom); (d) the target xy position (by atom selection with free-format input, or custom fractional coordinates). The adsorbent is translated so its anchor lands at the target at the specified vertical distance.
+**Mode 1 — on top of a specific site:** Places each adsorbent copy above a user-defined target point on the substrate. The user first enters the number of copies and the vertical distance (Å). For each copy, the user selects: (a) the placement side (top or bottom); (b) the substrate reference height (highest atom, a selected atom, or average height); (c) the adsorbent anchor point (centroid or a specific/lowest atom); (d) the target xy position (by atom selection with free-format input, or custom fractional coordinates). The adsorbent is translated so its anchor lands at the target at the specified vertical distance.
 
-**Mode 2 — ring around a target atom:** Places N copies evenly distributed at angular intervals of 2π/N around each chosen substrate atom (e.g. a decorating ion) using Rodrigues z-axis rotation. Supports multiple target atoms; the user specifies the number of targets and selects each one sequentially. The placement side (top or bottom) is auto-detected from the target atom z position relative to the substrate mean z; if the target lies within 0.01 Å of the mean (e.g. a flat monolayer), the user is prompted to choose the side. For each target, the user selects the initial adsorption direction (by atom selection or custom fractional coordinates). The adsorbent's lowest atom (top) or highest atom (bottom) is aligned with the target atom's height, and the radial distance from the target atom is set by the distance input.
+**Mode 2 — ring around a target atom:** The user first enters the number of target atoms and one radial distance (Å). Then, for each target in turn, the user selects the target atom (e.g. a decorating ion), the number of copies around it, and the initial adsorption direction (by atom selection or custom fractional coordinates). The copies of each target are distributed evenly at angular intervals of 2π/N using Rodrigues z-axis rotation, so different targets can have different numbers of copies. The direction to the initial site is taken by minimum image across the cell edges. The placement side (top or bottom) is auto-detected from the target atom z position relative to the substrate mean z; if the target lies within 0.01 Å of the mean (e.g. a flat monolayer), the user is prompted to choose the side. The adsorbent's lowest atom (top) or highest atom (bottom) is aligned with the target atom's height.
 
 **Automatic distance:** A negative distance switches to an automatic distance equal to the sum of the van der Waals radii of the two facing atoms (Alvarez radii; see Design Conventions). In mode 1 these are the outermost substrate atom on the chosen side and the adsorbent atom facing it, and the result is used as the vertical distance. In mode 2 they are the target atom and the adsorbent atom facing it, and the result is used as the radial distance. The value is computed per copy (mode 1) or per target (mode 2) and printed.
 
@@ -866,6 +866,7 @@ All scripts follow the same conventions:
 - van der Waals radii — 2D thickness (`convergePhono3py.py`, `analyzePhono3py.py`, `poscar2control.py`) and interlayer/adsorption distances (`vaspStack.py`, `vaspTwist.py`, `vaspAdsorb.py`) — all come from one table: S. Alvarez, *Dalton Trans.* **42**, 8617 (2013), H–Rn. Elements beyond Rn use 2.00 Å with a `REMIND!` message
 - Messages: `ERROR!` on a fatal problem stops the script with exit status 1 (as does a mechanically unstable structure), and at an interactive prompt it asks again; `WARNING!` reports a problem and continues; `REMIND!` notes a default or assumption the user should know about
 - Handles Selective Dynamics, anisotropic scale factors, and non-orthogonal cells
+- Groups of atoms (molecules, adsorbates, slabs, layers) are unwrapped across periodic boundaries with one shared `unwrap()` method: along each axis the largest gap between atoms is taken as the empty space, and the group is rebuilt in one piece from the atom just above it. This handles any group smaller than the cell, independent of atom order (`vaspShift.py`, `vaspVacuum.py`, `vaspAdsorb.py`, `vaspStack.py`, `vaspTwist.py`, `poscar2control.py`, `vaspRotate.py`, `calDistance.py`, `vaspFix.py`, `vaspDefect.py`, `vaspMove.py`; the 2D thickness in `analyzePhono3py.py` and `convergePhono3py.py` uses the same idea). Distances between two atoms still use the minimum-image convention
 - Atom-label comments (e.g., `Mo001`, `S002`) in output POSCARs for VESTA/XCrySDen identification
 - Output files formatted for xmgrace (`.dat` with column headers) unless otherwise noted
 
