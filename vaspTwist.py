@@ -501,9 +501,10 @@ def write_POSCAR(filepath, lattice_matrix, elements, atom_counts, positions_cart
 def unwrap(positions_direct):
     """Reconstruct a contiguous cluster by unwrapping periodic boundary conditions.
 
-    Shifts all atoms into the minimum-image frame relative to atom[0], so that
-    atoms split across a cell boundary are treated as geometrically contiguous.
-    Interatomic distances are preserved exactly.
+    Along each axis, the largest gap between atoms is taken as the empty space
+    (vacuum, or the space around a small group), and the atoms are made
+    contiguous across it. Works for any thickness smaller than the cell and
+    does not depend on atom order. Atom[0] keeps its original coordinate.
 
     Parameters
     ----------
@@ -516,10 +517,75 @@ def unwrap(positions_direct):
     """
 
     reference = np.copy(positions_direct[0])
-    delta = positions_direct - reference
-    delta -= np.round(delta)
+    unwrapped = np.empty_like(positions_direct)
+    for i in range(3):
+        frac = positions_direct[:, i] % 1.0
+        order = np.sort(frac)
+        gaps = np.diff(np.append(order, order[0] + 1.0))
+        bottom = order[(np.argmax(gaps) + 1) % len(order)]
+        unwrapped[:, i] = reference[i] + ((frac - bottom) % 1.0 - (frac[0] - bottom) % 1.0)
 
-    return reference, reference + delta
+    return reference, unwrapped
+
+
+def center_along_c(positions_direct):
+    """Move a monolayer along c so it sits in one piece in the middle of the cell.
+
+    The layer is rebuilt across the cell boundary with unwrap(), then shifted
+    along c only so the middle of its c range lands at 0.5. The a and b
+    coordinates are not changed, so poscar_structure_matches (in-plane only)
+    is unaffected. This keeps the layer thickness and the highest/lowest
+    atoms correct when the input layer is split across c.
+
+    Parameters
+    ----------
+    positions_direct : np.ndarray (N, 3) — fractional coordinates in [0, 1)
+
+    Returns
+    -------
+    np.ndarray (N, 3) — fractional coordinates in [0, 1), layer centered along c
+    """
+
+    _, unwrapped = unwrap(positions_direct)
+    c = unwrapped[:, 2]
+    new = np.copy(positions_direct)
+    new[:, 2] = (c - (c.max() + c.min()) / 2.0 + 0.5) % 1.0
+
+    return new
+
+
+def check_cell_height(bottom, top):
+    """Warn if the cell is too short along c to hold the bilayer with real vacuum.
+
+    Every candidate bilayer uses the bottom cell's c vector, so the check is
+    the same for all of them: the bilayer height is the bottom thickness plus
+    the top thickness plus the interlayer gap. The vacuum left in the cell
+    must be larger than that gap; otherwise each layer also faces its periodic
+    image across a smaller gap, and the bilayer is no longer isolated.
+
+    Parameters
+    ----------
+    bottom, top : dict — from read_POSCAR (layers already centered along c)
+    """
+
+    lattice_matrix = bottom["lattice_matrix"]
+    normal = np.cross(lattice_matrix[0], lattice_matrix[1])
+    normal /= np.linalg.norm(normal)
+    cell_height = abs(lattice_matrix[2] @ normal)
+
+    thickness_bottom = np.ptp(bottom["positions_cartesian"][:, 2])
+    thickness_top    = np.ptp(top["positions_cartesian"][:, 2])
+    gap = compute_interlayer_gap(bottom["species"], bottom["positions_cartesian"],
+                                 top["species"], top["positions_cartesian"])
+    vacuum_left = cell_height - (thickness_bottom + thickness_top + gap)
+
+    if vacuum_left <= gap:
+        print(f"WARNING! Vacuum left in the bilayer cell is {vacuum_left:.4f} Å, "
+              f"not larger than the interlayer gap ({gap:.4f} Å).")
+        print("         The cell is too short along c: each layer also faces its periodic image")
+        print("         across a smaller gap, and the bilayer may be drawn split across the cell.")
+        print("         Add vacuum to the bottom POSCAR first (its c vector sets the bilayer cell),")
+        print("         e.g. with vaspVacuum.py, then run again.")
 
 
 def center_sheet(positions_direct):
@@ -2161,6 +2227,12 @@ def main():
 
     bottom = read_POSCAR(bottom_file)
     top    = read_POSCAR(top_file) if top_file != bottom_file else bottom
+
+    # Put each monolayer in one piece in the middle of its cell along c (a and b unchanged)
+    for layer in ([bottom] if top is bottom else [bottom, top]):
+        layer["positions_direct"] = center_along_c(layer["positions_direct"])
+        layer["positions_cartesian"] = direct_to_cartesian(layer["lattice_matrix"], layer["positions_direct"])
+    check_cell_height(bottom, top)
 
     working_dir       = os.getcwd()
     twist_list_path   = os.path.join(working_dir, TWIST_LIST_FILE)
