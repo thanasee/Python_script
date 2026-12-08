@@ -1,7 +1,6 @@
 #!/usr/bin/env python
 
 import os
-import readline
 import subprocess
 from sys import argv, exit
 from glob import glob
@@ -174,22 +173,6 @@ def read_phonopy_fc2(fc_file, fc_format="text", p2s_map=None):
         exit(1)
 
 
-def ask_output_layout():
-    """
-    Prompt for the output force constants layout.
-
-    Returns
-    -------
-    bool
-        True for compact, False for full.
-    """
-    while True:
-        choice = input("Output layout (1 = full, 2 = compact): ").strip()
-        if choice in ("1", "2"):
-            return choice == "2"
-        print("ERROR! Enter 1 or 2.")
-
-
 def project_fc2_to_parameters(force_constants, cluster_space):
     """
     Project FC2 force constants onto the cluster space parameters.
@@ -357,16 +340,13 @@ def main():
     if n_cols != len(supercell):
         print(f"ERROR! '{input_fc_file}' has {n_cols} supercell atoms but SPOSCAR has {len(supercell)}.")
         exit(1)
-    input_compact = n_rows != n_cols
-    print(f"Input force constants: {'compact' if input_compact else 'full'} ({n_rows} x {n_cols})")
-    output_compact = ask_output_layout()
-
+    # Output keeps the input layout (full or compact)
     p2s_map = None
-    if input_compact or output_compact:
+    if n_rows != n_cols:
         phonopy_primitive = get_phonopy_primitive(primitive, supercell)
         p2s_map = phonopy_primitive.p2s_map
     fc2 = read_phonopy_fc2(input_fc_file, fc_format, p2s_map)
-    if input_compact:
+    if p2s_map is not None:
         fc2 = compact_fc_to_full_fc(phonopy_primitive, fc2)
 
     cluster_space = build_cluster_space(primitive, supercell, cutoff_margin)
@@ -379,11 +359,11 @@ def main():
 
     # Write to a temporary file first, so the original is never lost on failure
     tmp_fc_file = input_fc_file + ".tmp"
-    write_phonopy_fc2(fc2_rot, tmp_fc_file, fc_format, p2s_map if output_compact else None)
+    write_phonopy_fc2(fc2_rot, tmp_fc_file, fc_format, p2s_map)
     os.rename(input_fc_file, old_fc_file)
     os.rename(tmp_fc_file, input_fc_file)
     print(f"REMIND! Original force constants renamed to '{old_fc_file}'; "
-          f"corrected {'compact' if output_compact else 'full'} force constants written to '{input_fc_file}'.")
+          f"corrected force constants written to '{input_fc_file}'.")
 
 
 if __name__ == "__main__":
