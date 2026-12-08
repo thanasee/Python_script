@@ -48,25 +48,17 @@ Scripts in this category post-process force constants and read HDF5 output files
 
 #### `enforceIFC.py`
 
-Enforces rotational sum rules (Huang and Born-Huang) on second-order interatomic force constants (IFC2) using [hiPhive](https://hiphive.materialsmodeling.org/), and writes the corrected IFC2 in Phonopy-compatible format. Reads `POSCAR` (primitive cell) and `SPOSCAR` (supercell) from the working directory. If no input IFC file is given and `FORCE_CONSTANTS` is not present, the script auto-generates one by calling Phonopy on the `vaspout-*.h5` displacement files in the working directory. An input IFC file that is given explicitly but does not exist is an error.
+Enforces rotational sum rules (Huang and Born-Huang) on second-order interatomic force constants (IFC2) using [hiPhive](https://hiphive.materialsmodeling.org/). Reads `POSCAR` (primitive cell) and `SPOSCAR` (supercell) from the working directory.
 
 ```
-Usage: enforceIFC.py <input FORCE_CONSTANTS> <output FORCE_CONSTANTS>
+Usage: enforceIFC.py <input FORCE_CONSTANTS>
 ```
 
-File format is auto-detected from the extension: `.hdf5` → HDF5; any other extension → Phonopy text format. Both input and output independently follow this rule. The input IFC2 must be in full format (N × N); a compact file (e.g. the Phono3py 4.x default `fc2.hdf5`) stops the script with an `ERROR!`. The output is always full format. The cutoff radius for the hiPhive cluster space is set to the maximum cutoff supported by the supercell geometry minus a margin of 10<sup>–3</sup> Å. The margin must be clearly larger than hiPhive's symmetry tolerance (10<sup>–5</sup> Å), because for even supercell dimensions a neighbor shell lies exactly at the maximum cutoff.
+The corrected IFC2 replaces the input file, in the same format (`.hdf5` → HDF5, otherwise Phonopy text) and layout (full or compact) as the input. The original is kept as `<name>_old<ext>` (e.g. `fc2.hdf5` → `fc2_old.hdf5`); if that file already exists, the script stops with an `ERROR!`. Compact rows follow the `primitive_matrix` in the first phonopy/phono3py yaml file found in the working directory (Phonopy `auto` with a `REMIND!` if none).
 
-**Correction only:** The IFC2 is projected onto the hiPhive cluster space and the sum rules are enforced on the parameters; the difference between the corrected and uncorrected reconstructions is then added to the input IFC2. Pairs beyond the cutoff (e.g. the shell at half the supercell length) are therefore kept as they are instead of being set to zero, and an input that already satisfies the sum rules is returned unchanged.
+Only the rotational correction is added to the input, so pairs beyond the hiPhive cutoff (maximum supercell cutoff − 10<sup>–3</sup> Å) are kept unchanged.
 
-**Defaults (when arguments are omitted):**
-- `input FORCE_CONSTANTS` — `FORCE_CONSTANTS` (Phonopy text format)
-- `output FORCE_CONSTANTS` — `<input_basename>_rot` (same format as input; e.g., `FORCE_CONSTANTS_rot` or `FORCE_CONSTANTS_rot.hdf5`)
-
-**Auto-generation of IFC file (when `input FORCE_CONSTANTS` is omitted and `FORCE_CONSTANTS` is absent; Phonopy 4.x CLI):**
-1. If `phonopy_params.yaml` is not present, runs `phonopy-init --fz vaspout-sposcar.h5 $(printf "%s\n" vaspout-*.h5 | grep -v '^vaspout-sposcar.h5$') --sp` to generate it (requires `phonopy_disp.yaml` in the working directory)
-2. Runs `phonopy phonopy_params.yaml --writefc --full-fc` to write `FORCE_CONSTANTS`
-
-**Output:** One IFC2 file with rotational sum rules enforced, ready for use with Phonopy or Phono3py.
+If the argument is omitted, `FORCE_CONSTANTS` is used. If it does not exist, it is generated with Phonopy 4.x from `vaspout-sposcar.h5` and the displacement `vaspout-*.h5` files (needs `phonopy_disp.yaml`): `phonopy-init --fz ... --sp`, then `phonopy phonopy_params.yaml --writefc --full-fc`.
 
 ---
 
