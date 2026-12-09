@@ -138,6 +138,49 @@ def _skip_augmentation(lines, line_idx, total_atoms):
     return line_idx
 
 
+def _detect_spin(lines, line_idx, ngrid, total_atoms):
+    """Detect whether more density blocks follow the total density, without reading them.
+
+    In a spin-polarized CHGCAR the first augmentation block is followed by a
+    line of per-atom magnetic moments (N values; 3N values for a non-collinear
+    run) and then the next 'NGXF NGYF NGZF' header. Only these few lines are
+    scanned; the magnetization grids themselves are never parsed.
+
+    Parameters
+    ----------
+    lines : list of str
+        File contents.
+    line_idx : int
+        Index of the first line after the total density (and its augmentation).
+    ngrid : tuple of int
+        Grid dimensions the next header must match.
+    total_atoms : int
+        Number of atoms, used to tell N from 3N moments.
+
+    Returns
+    -------
+    ispin : int
+        1 if no further density block, else 2.
+    noncollinear : bool
+        True if the moment line holds 3N values (LNONCOLLINEAR/LSORBIT).
+    """
+    n_moments = 0
+    for peek in range(line_idx, len(lines)):
+        if _looks_like_grid_header(lines[peek], ngrid):
+            noncollinear = (total_atoms > 0 and n_moments == 3 * total_atoms)
+            return 2, noncollinear
+        tokens = lines[peek].split()
+        try:
+            [float(t) for t in tokens]
+        except ValueError:
+            return 1, False
+        n_moments += len(tokens)
+        if n_moments > 3 * total_atoms:
+            # More numbers than a moment line can hold: not a moment line
+            return 1, False
+    return 1, False
+
+
 def read_CHGCAR(filepath):
     """Read a CHGCAR-format volumetric file (CHGCAR, CHG, PARCHG).
 
@@ -150,14 +193,16 @@ def read_CHGCAR(filepath):
     -------
     chgcar : dict
         Keys: lattice_matrix, elements, atom_counts, total_atoms,
-        positions_direct, ngrid, ispin, density_tot, density_mag
-        (None unless ISPIN = 2).
+        positions_direct, ngrid, ispin (1 or 2), noncollinear (bool),
+        density_tot.
 
     Notes
     -----
     Grid values are returned as stored, rho(r) * V_cell, so they can be
-    written back out with no renormalization. Non-collinear
-    (LSORBIT/LNONCOLLINEAR) files raise an error.
+    written back out with no renormalization. Only the first block, the
+    total density, is read: it is the total charge for ISPIN = 1, ISPIN = 2
+    and non-collinear (LSORBIT/LNONCOLLINEAR) files alike. Magnetization
+    blocks are detected (ispin, noncollinear) but not parsed.
     """
     if not os.path.exists(filepath):
         print(f"ERROR!\nFile: {filepath} does not exist.")
@@ -233,26 +278,8 @@ def read_CHGCAR(filepath):
     ngrid, density_tot, line_idx = _read_grid_block(lines, line_idx)
     line_idx = _skip_augmentation(lines, line_idx, total_atoms)
 
-    ispin = 1
-    density_mag = None
-    peek = line_idx
-    while peek < len(lines) and lines[peek].strip() == '':
-        peek += 1
-    if peek < len(lines) and _looks_like_grid_header(lines[peek], ngrid):
-        ispin = 2
-        _, density_mag, line_idx = _read_grid_block(lines, peek)
-        line_idx = _skip_augmentation(lines, line_idx, total_atoms)
-
-        # A third density block would mean a non-collinear (LSORBIT) CHGCAR.
-        peek2 = line_idx
-        while peek2 < len(lines) and lines[peek2].strip() == '':
-            peek2 += 1
-        if peek2 < len(lines) and _looks_like_grid_header(lines[peek2], ngrid):
-            print("ERROR! This CHGCAR appears to carry more than 2 density "
-                  "blocks (mx/my/mz), suggesting a non-collinear "
-                  "(LSORBIT/LNONCOLLINEAR) calculation, which is not "
-                  "currently supported.")
-            exit(1)
+    # Further blocks are magnetization only; detect them for reporting, do not read them
+    ispin, noncollinear = _detect_spin(lines, line_idx, ngrid, total_atoms)
 
     return {"lattice_matrix":    lattice_matrix,
             "elements":          elements,
@@ -261,8 +288,8 @@ def read_CHGCAR(filepath):
             "positions_direct":  positions_direct,
             "ngrid":             ngrid,
             "ispin":             ispin,
-            "density_tot":       density_tot,
-            "density_mag":       density_mag}
+            "noncollinear":      noncollinear,
+            "density_tot":       density_tot}
 
 
 def read_POTCAR(filepath):
@@ -358,8 +385,8 @@ def task_charge_difference(chgcar_AB, chgcar_A, chgcar_B):
     Notes
     -----
     Grid dimensions must match (hard error); a lattice mismatch beyond
-    1e-4 Å only warns. For ISPIN = 2 inputs only the total density is
-    differenced; the magnetization block is ignored.
+    1e-4 Å only warns. For ISPIN = 2 and non-collinear inputs only the
+    total density is differenced; the magnetization blocks are not read.
     """
     if not (chgcar_AB["ngrid"] == chgcar_A["ngrid"] == chgcar_B["ngrid"]):
         print(f"ERROR! Grid mismatch: AB{chgcar_AB['ngrid']}, "
@@ -386,9 +413,12 @@ def main():
     chgcar_AB = read_CHGCAR(path_AB)
     chgcar_A = read_CHGCAR(path_A)
     chgcar_B = read_CHGCAR(path_B)
-    print(f"Read {path_AB}: grid {chgcar_AB['ngrid']}, {chgcar_AB['total_atoms']} atoms")
-    print(f"Read {path_A}: grid {chgcar_A['ngrid']}, {chgcar_A['total_atoms']} atoms")
-    print(f"Read {path_B}: grid {chgcar_B['ngrid']}, {chgcar_B['total_atoms']} atoms")
+    for path, chgcar in ((path_AB, chgcar_AB), (path_A, chgcar_A), (path_B, chgcar_B)):
+        print(f"Read {path}: grid {chgcar['ngrid']}, {chgcar['total_atoms']} atoms")
+        if chgcar["noncollinear"]:
+            print(f"REMIND! {path} is non-collinear; only the total density (first block) is used.")
+        elif chgcar["ispin"] == 2:
+            print(f"REMIND! {path} is spin-polarized (ISPIN = 2); only the total density (first block) is used.")
 
     diff = task_charge_difference(chgcar_AB, chgcar_A, chgcar_B)
 
