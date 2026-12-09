@@ -9,10 +9,11 @@ import numpy as np
 def usage():
     """Print usage information and exit."""
     print("""
-Usage: calRMS.py <input POSCAR> <input FORCE_CONSTANTS>
+Usage: calRMS.py <input SPOSCAR> <input FORCE_CONSTANTS>
 
 This script calculate RMS of 2nd order of IFCs
-and compare with distance between atoms from POSCAR/CONTCAR files
+and compare with distance between atoms in the supercell (SPOSCAR),
+the same supercell as the FORCE_CONSTANTS file.
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
@@ -282,43 +283,59 @@ def read_FORCE_CONSTANTS(filepath, total_atoms):
             "rms": rms}
 
 
-def compute_image_offsets(lattice_matrix):
-    """Compute Cartesian offset vectors for all 27 periodic images.
+def minimum_image_distances(diff_cartesian, lattice_matrix):
+    """Return the exact minimum-image length of each displacement vector.
 
-    Generates all combinations of (k, l, m) in {-1, 0, 1}^3 and converts
-    them to Cartesian coordinates using the lattice matrix. These offsets
-    are used for minimum image distance calculations under PBC.
+    Each vector is first wrapped to fractional components in [-0.5, 0.5).
+    For a strongly skewed cell the nearest image can still lie more than one
+    cell away, so all images within the range that can possibly be shorter
+    are checked: an image k gives a shorter vector only if
+    |f_i + k_i| <= |d| |b_i| for every axis, where b_i are the reciprocal
+    vectors (without 2 pi), so |k_i| <= ceil(|d|max |b_i| + 0.5). For normal
+    cells this is the usual 27-image search.
 
     Parameters
     ----------
-    lattice_matrix : np.ndarray, shape (3, 3), Cartesian lattice vectors in Angstrom
+    diff_cartesian : np.ndarray, shape (M, 3) — displacement vectors in Å
+    lattice_matrix : np.ndarray, shape (3, 3) — row vectors of the lattice in Å
 
     Returns
     -------
-    image_offsets : np.ndarray, shape (27, 3), Cartesian offset vectors in Angstrom
+    np.ndarray, shape (M,) — minimum-image distances in Å
     """
 
-    klm = np.array([[k, l, m] for k in range(-1, 2)
-                               for l in range(-1, 2)
-                               for m in range(-1, 2)])   # (27, 3)
+    inverse = np.linalg.inv(lattice_matrix)
+    diff_direct = diff_cartesian @ inverse
+    diff_direct -= np.round(diff_direct)
+    diff_wrapped = diff_direct @ lattice_matrix
+    if len(diff_wrapped) == 0:
+        return np.zeros(0)
 
-    return klm @ lattice_matrix
+    radius = np.max(np.linalg.norm(diff_wrapped, axis=1))
+    reciprocal_lengths = np.linalg.norm(inverse, axis=0)   # |b_i|, columns of L^-1
+    n_max = np.ceil(radius * reciprocal_lengths + 0.5).astype(int)
+    klm = np.array([[k, l, m] for k in range(-n_max[0], n_max[0] + 1)
+                              for l in range(-n_max[1], n_max[1] + 1)
+                              for m in range(-n_max[2], n_max[2] + 1)])
+    image_offsets = klm @ lattice_matrix
+
+    images = diff_wrapped[:, np.newaxis, :] + image_offsets[np.newaxis, :, :]
+    return np.linalg.norm(images, axis=2).min(axis=1)
 
 
-def calculate_distance_rms(lattice_matrix, total_atoms, positions_cartesian, image_offsets,
+def calculate_distance_rms(lattice_matrix, total_atoms, positions_cartesian,
                            pair_list, rms, species):
     """Calculate minimum image distances and pair them with IFC RMS values.
 
     For each symmetry-inequivalent atom (select atom), computes the minimum
-    periodic image distance to every other atom using vectorised NumPy
-    broadcasting over all 27 image offsets. Results are sorted by distance.
+    periodic image distance to every other atom with
+    minimum_image_distances(). Results are sorted by distance.
 
     Parameters
     ----------
     lattice_matrix      : np.ndarray, shape (3, 3), Cartesian lattice vectors in Angstrom
     total_atoms         : int, total number of atoms
     positions_cartesian : np.ndarray, shape (N, 3), Cartesian coordinates in Angstrom
-    image_offsets       : np.ndarray, shape (27, 3), PBC image offset vectors in Angstrom
     pair_list           : list of list of str, atom pair indices from FORCE_CONSTANTS
     rms                 : list of float, RMS of each 3x3 IFC block in eV/Angstrom^2
     species             : list of str, element symbol per atom in POSCAR order
@@ -341,14 +358,9 @@ def calculate_distance_rms(lattice_matrix, total_atoms, positions_cartesian, ima
         other_species = [species[i] for i in range(total_atoms) if i != select]
         other_rms = [rms[i + index * total_atoms] for i in range(total_atoms) if i != select]
 
-        # Displacement vectors: (N-1, 3)
+        # Displacement vectors: (N-1, 3), then exact minimum-image distances: (N-1,)
         diff = other_positions_cartesian - reference_position_cartesian
-
-        # Add all image offsets: (N-1, 1, 3) + (1, 27, 3) → (N-1, 27, 3)
-        diff_images = diff[:, np.newaxis, :] + image_offsets[np.newaxis, :, :]
-
-        # Minimum image distances: (N-1,)
-        min_distances = np.linalg.norm(diff_images, axis=2).min(axis=1)
+        min_distances = minimum_image_distances(diff, lattice_matrix)
 
         for symbol, distance, r in zip(other_species, min_distances, other_rms):
             distance_rms.append((species[select], symbol, distance, r))
@@ -397,9 +409,8 @@ def main():
     # Keep the original POSCAR order: FORCE_CONSTANTS indices refer to it
     poscar = read_POSCAR(argv[1])
     force_constants = read_FORCE_CONSTANTS(argv[2], poscar["total_atoms"])
-    image_offsets = compute_image_offsets(poscar["lattice_matrix"])
     distance_rms = calculate_distance_rms(poscar["lattice_matrix"], poscar["total_atoms"], poscar["positions_cartesian"],
-                                          image_offsets, force_constants["pair_list"], force_constants["rms"], poscar["species"])
+                                          force_constants["pair_list"], force_constants["rms"], poscar["species"])
     write_output(list(dict.fromkeys(poscar["elements"])), distance_rms)
 
 
