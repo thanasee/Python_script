@@ -125,8 +125,9 @@ def ask_step(ymax):
     """
     Suggest valid step sizes then prompt the user to choose one.
 
-    Computes integer factors of ymax as step size candidates and
-    prints them before prompting. Loops until a valid step is entered
+    Suggests round step sizes (see suggest_steps()) that divide ymax into
+    2 to 20 equal parts, so they also work for small maxima such as a
+    Poisson's ratio of 0.5. Loops until a valid step is entered
     (positive and strictly less than ymax).
 
     Parameters
@@ -140,8 +141,11 @@ def ask_step(ymax):
     float
         A valid step size entered by the user.
     """
-    factors = get_factors(ymax)
-    print(f"Suggested step sizes (factors of {int(ymax)}): {factors}")
+    steps = suggest_steps(ymax)
+    if steps:
+        print(f"Suggested step sizes for maximum {ymax:g}: " + ", ".join(f"{x:g}" for x in steps))
+    else:
+        print(f"REMIND! No round step divides {ymax:g} evenly; the last tick will be below the maximum.")
     while True:
         try:
             step = float(input("Enter your step size: "))
@@ -186,31 +190,54 @@ def load_data(filepath):
     return degrees, radians, values
 
 
-def get_factors(n):
+def suggest_steps(ymax, min_ticks=2, max_ticks=20):
     """
-    Return all positive integer factors of n in ascending order.
+    Return round step sizes that divide ymax into equal parts.
 
-    Uses trial division up to sqrt(n) and collects both the divisor
-    and its complement for efficiency.
+    Candidates are 1, 2, 2.5 and 5 times a power of ten, kept when
+    ymax / step is a whole number between min_ticks and max_ticks.
 
     Parameters
     ----------
-    n : float or int
-        The value to factorize. Rounded to the nearest integer
-        before computation.
+    ymax : float
+        Maximum radial value.
+    min_ticks, max_ticks : int
+        Allowed number of steps from 0 to ymax.
 
     Returns
     -------
-    list of int
-        Sorted list of all integer factors of round(n).
+    list of float
+        Suggested steps, largest first.
     """
-    n = int(round(n))
-    factors = sorted(set(
-        f for i in range(1, int(n**0.5) + 1) if n % i == 0
-        for f in (i, n // i)
-    ))
+    steps = []
+    for power in range(int(np.floor(np.log10(ymax))) - 2, int(np.floor(np.log10(ymax))) + 1):
+        for mantissa in (5.0, 2.5, 2.0, 1.0):
+            step = mantissa * 10.0 ** power
+            count = ymax / step
+            if min_ticks <= round(count) <= max_ticks and np.isclose(count, round(count), rtol=0, atol=1e-9):
+                steps.append(float(f"{step:.12g}"))
+    return sorted(set(steps), reverse=True)
 
-    return factors
+
+def step_decimals(step, decimal):
+    """
+    Return the number of decimal places needed to print ticks of a step.
+
+    Parameters
+    ----------
+    step : float
+        Tick spacing.
+    decimal : int
+        Default decimal places of the property.
+
+    Returns
+    -------
+    int
+        max(decimal, decimal places of step), so a step such as 2.5 N/m
+        or 0.025 is not rounded away in the tick positions and labels.
+    """
+    text = f"{step:.10f}".rstrip('0')
+    return max(decimal, len(text.split('.')[1]) if '.' in text else 0)
 
 
 def build_tick_labels(ymax, step, decimal):
@@ -416,6 +443,7 @@ def main():
     ymax = ask_positive_float("Enter your maximum size: ")
     step = ask_step(ymax)
 
+    decimal = step_decimals(step, decimal)
     sub_y_labels = build_tick_labels(ymax, step, decimal)
     configure_cartesian_axis(ax, sub_y_labels, ymax, title, decimal)
     configure_polar_axis(axp, sub_y_labels, ymax)
