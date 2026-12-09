@@ -925,7 +925,7 @@ def report_convergence(directories):
 
         n = min(len(energies), len(forces))
         if n == 0:
-            print(f"  Warning: no data in {outcar}")
+            print(f"  WARNING! no data in {outcar}")
             continue
 
         energy0 = None
