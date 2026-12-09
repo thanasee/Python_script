@@ -581,7 +581,7 @@ def rotate_sheet(positions_cartesian, degree):
     Parameters
     ----------
     positions_cartesian : np.ndarray, shape (N, 3) — Cartesian coordinates in Å
-    degree              : float — rotation angle in degrees (counterclockwise)
+    degree              : float — rotation angle in degrees (clockwise seen from +z)
 
     Returns
     -------
@@ -880,6 +880,53 @@ def get_flip_grid(lattice_type):
                 ('z',    'Fz')]
 
 
+def get_stack_operations(flips, rotations):
+    """Combine flips and rotations and drop pairs that repeat an earlier one.
+
+    A flip followed by a rotation is one point operation on the second layer,
+    and both act about the same in-plane centroid, so two pairs with the same
+    3x3 operation matrix give the same bilayer. For example, Fy R0 equals
+    Fx R180 and Fxy R0 equals F0 R180. Only the first pair of each operation
+    is kept, in flip-then-rotation order.
+
+    Parameters
+    ----------
+    flips     : list[tuple[str, str]]   — (flip_mode, label) entries
+    rotations : list[tuple[float, str]] — (angle_deg, label) entries
+
+    Returns
+    -------
+    operations : list[tuple[str, str, float, str]] — (flip_mode, flip_label, angle_deg, rot_label)
+    skipped    : list[tuple[str, str]]             — ('<flip>_<rot>', '<flip>_<rot>' it repeats)
+    """
+
+    flip_matrix = {'none': np.diag([ 1.,  1.,  1.]),
+                   'z':    np.diag([ 1.,  1., -1.]),
+                   'x':    np.diag([-1.,  1.,  1.]),
+                   'y':    np.diag([ 1., -1.,  1.]),
+                   'xy':   np.diag([-1., -1.,  1.])}
+
+    operations, matrices, skipped = [], [], []
+    for flip_mode, flip_label in flips:
+        for degree, rot_label in rotations:
+            radian = np.radians(degree)
+            cos, sin = np.cos(radian), np.sin(radian)
+            # Same rotation as rotate_sheet (column-vector form)
+            rotate_matrix = np.array([[ cos, sin, 0.],
+                                      [-sin, cos, 0.],
+                                      [  0.,  0., 1.]])
+            matrix = rotate_matrix @ flip_matrix[flip_mode]
+            match = next((k for k, m in enumerate(matrices) if np.allclose(m, matrix, atol=1e-8)), None)
+            if match is None:
+                operations.append((flip_mode, flip_label, degree, rot_label))
+                matrices.append(matrix)
+            else:
+                kept = operations[match]
+                skipped.append((f"{flip_label}_{rot_label}", f"{kept[1]}_{kept[3]}"))
+
+    return operations, skipped
+
+
 def shift_sheet(positions_direct, shift_a, shift_b):
     """Translate a sheet by a fractional shift along the a and b lattice directions.
 
@@ -946,7 +993,7 @@ def build_bilayer(atom_counts, first_positions_direct, second_positions_direct, 
             "flags": new_flags if selective_dynamics else None}
 
 
-def write_stack_list(filepath, flips, rotations, shifts, working_dir, place):
+def write_stack_list(filepath, operations, shifts, working_dir, place):
     """Write a summary file listing all generated stacking configurations.
 
     Records the index, directory path, and the flip, rotation, and shift
@@ -956,8 +1003,8 @@ def write_stack_list(filepath, flips, rotations, shifts, working_dir, place):
     Parameters
     ----------
     filepath    : str                            — path to the output summary file
-    flips       : list[tuple[str, str]]          — (flip_mode, label) entries
-    rotations   : list[tuple[float, str]]        — (angle_deg, label) entries
+    operations  : list[tuple[str, str, float, str]] — (flip_mode, flip_label, angle_deg, rot_label)
+                  entries from get_stack_operations()
     shifts      : list[tuple[float, float, str]] — (shift_a, shift_b, label) entries
     working_dir : str                            — directory holding the output folders
     place       : int                            — zero-padding width of the index
@@ -969,15 +1016,14 @@ def write_stack_list(filepath, flips, rotations, shifts, working_dir, place):
                 f"{'Path'}\n")
         o.write("-" * 110 + "\n")
         i = 1
-        for _, flip_label in flips:
-            for _, rot_label in rotations:
-                for shift_a, shift_b, stack_label in shifts:
-                    output_dir = os.path.join(working_dir,
-                                              f"{str(i).zfill(place)}_{flip_label}_{rot_label}_{stack_label}")
-                    o.write(f"{i:<6}  {flip_label:<6}  {rot_label:<10}  "
-                            f"{stack_label:<10}  {shift_a:>10.6f}  {shift_b:>10.6f}  "
-                            f"{output_dir}\n")
-                    i += 1
+        for _, flip_label, _, rot_label in operations:
+            for shift_a, shift_b, stack_label in shifts:
+                output_dir = os.path.join(working_dir,
+                                          f"{str(i).zfill(place)}_{flip_label}_{rot_label}_{stack_label}")
+                o.write(f"{i:<6}  {flip_label:<6}  {rot_label:<10}  "
+                        f"{stack_label:<10}  {shift_a:>10.6f}  {shift_b:>10.6f}  "
+                        f"{output_dir}\n")
+                i += 1
 
 
 def main():
@@ -1000,7 +1046,13 @@ def main():
     shifts    = get_shift_grid(lattice_type)
     rotations = get_rotation_grid(lattice_type)
     flips     = get_flip_grid(lattice_type)
-    total = len(flips) * len(rotations) * len(shifts)
+    operations, skipped = get_stack_operations(flips, rotations)
+    if skipped:
+        print(f"REMIND! Skipped {len(skipped)} flip/rotation pairs that give the same bilayer as an earlier pair:")
+        print("        " + ", ".join(f"{a} = {b}" for a, b in skipped))
+    # Flips that are left with no rotation are not used
+    flips = [(mode, label) for mode, label in flips if any(op[0] == mode for op in operations)]
+    total = len(operations) * len(shifts)
     check_cell_height(monolayer["lattice_matrix"], monolayer["species"], monolayer["positions_cartesian"],
                       second_positions_cartesian, flips)
 
@@ -1015,7 +1067,7 @@ def main():
         flipped_positions_cartesian[:, 2] += (np.max(monolayer["positions_cartesian"][:, 2]) + interlayer_gap
                                               - np.min(flipped_positions_cartesian[:, 2]))
 
-        for degree, rot_label in rotations:
+        for degree, rot_label in [(op[2], op[3]) for op in operations if op[0] == flip_mode]:
             if np.abs(degree) > 1e-8:
                 rotated_positions_cartesian = rotate_sheet(flipped_positions_cartesian, degree)
             else:
@@ -1044,7 +1096,7 @@ def main():
 
     stack_list = "STACK_LIST.dat"
     stack_list_path = os.path.join(working_dir, stack_list)
-    write_stack_list(stack_list_path, flips, rotations, shifts, working_dir, place)
+    write_stack_list(stack_list_path, operations, shifts, working_dir, place)
     print(f"Stack list written to: {stack_list}\n")
 
 
