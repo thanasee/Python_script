@@ -41,7 +41,8 @@ def read_structure(poscar_file):
         print(f"ERROR!\nFile: {poscar_file} does not exist.")
         exit(1)
 
-    return read(poscar_file)
+    # format='vasp' so any file name works (ASE guesses the format only from names like POSCAR/CONTCAR)
+    return read(poscar_file, format='vasp')
 
 
 def read_piezo_stress(outcar_file):
@@ -125,7 +126,7 @@ def read_piezo_stress(outcar_file):
             input_ionic = input("Enter choice: ")
             if input_ionic in ('1', '2'):
                 break
-            print("WARNING! Wrong input")
+            print("ERROR! Choose again.")
 
         if input_ionic == '1':
             piezo_label = 'relaxed-ion'
@@ -261,14 +262,14 @@ C16 C26 C36 C46 C56 C66""")
         try:
             elastic_flat = np.array(input().split(), dtype=float)
         except ValueError:
-            print("WARNING! Input must be numbers.")
+            print("ERROR! Input must be numbers. Enter again.")
             continue
         if len(elastic_flat) == 9:
             return elastic_flat.reshape(3, 3)
         elif len(elastic_flat) == 36:
             return elastic_flat.reshape(6, 6)
         else:
-            print("WARNING! Input must be 9 or 36 components.")
+            print("ERROR! Input must be 9 or 36 components. Enter again.")
 
 
 def get_elastic_tensor(outcar_lines):
@@ -765,7 +766,7 @@ def main():
             run_3d(piezostress_coef, elastic_coef, elastic_source, piezo_label, strain_label)
             break
         else:
-            print("WARNING! Wrong input")
+            print("ERROR! Choose again.")
 
 
 if __name__ == '__main__':
