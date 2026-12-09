@@ -1039,7 +1039,7 @@ def ask_dimensionality():
     if not os.path.exists(poscar_path):
         poscar_path = input("POSCAR not found in current directory. Enter path to POSCAR: ").strip()
         if not os.path.exists(poscar_path):
-            print(f"ERROR! POSCAR file '{poscar_path}' does not exist. Using 3D (no renormalization).")
+            print(f"WARNING! POSCAR file '{poscar_path}' does not exist. Using 3D (no renormalization).")
             return 1.0, None, None
 
     poscar    = read_POSCAR(poscar_path)
@@ -1281,7 +1281,7 @@ def main():
         gruneisen_input_file = argv[2]
     else:
         if len(argv) == 3:
-            print(f"\nGruneisen file '{argv[2]}' does not exist.")
+            print(f"\nWARNING! Gruneisen file '{argv[2]}' does not exist.")
         if ask_gruneisen_run(mesh):
             result = subprocess.run(
                 "phono3py --mesh " + " ".join(map(str, mesh)) + " --gruneisen",
