@@ -610,6 +610,36 @@ def get_vdw_radius(element):
     return VDW_RADIUS.get(element, 2.00)
 
 
+def input_distance(prompt):
+    """Prompt the user for a distance in Angstrom.
+
+    Any finite number is accepted (e.g. '2.5', '-1', '3e0'). A negative value
+    means the distance is defined automatically from vdW radii by the caller.
+    Text that is not a number, 'nan' and 'inf' are rejected and the prompt is
+    repeated.
+
+    Parameters
+    ----------
+    prompt : str — message shown at the input prompt
+
+    Returns
+    -------
+    float — the distance in Angstrom
+    """
+
+    while True:
+        text = input(prompt).strip()
+        try:
+            value = float(text)
+        except ValueError:
+            print("ERROR! Distance must be a number. Try again.")
+            continue
+        if not np.isfinite(value):
+            print("ERROR! Distance must be a finite number. Try again.")
+            continue
+        return value
+
+
 def place_onsite(lattice_matrix_substrate, total_atoms_substrate, total_atoms_adsorbent, positions_substrate,
                  positions_adsorbent, species_substrate, species_adsorbent, selective_dynamics, flags_adsorbent):
     """Place one or more adsorbent copies on user-selected substrate sites.
@@ -650,13 +680,8 @@ def place_onsite(lattice_matrix_substrate, total_atoms_substrate, total_atoms_ad
         except ValueError:
             print("ERROR! Invalid input! Please enter a number.")
 
-    # Input vertical distance
-    while True:
-        delta = input("Enter distance between substrate and adsorbent (Angstrom): ")
-        if delta.lstrip('-').replace('.', '', 1).isdigit():
-            delta = float(delta)
-            break
-        print("ERROR! Distance must be number")
+    # Input vertical distance (negative = auto from vdW radii)
+    delta = input_distance("Enter distance between substrate and adsorbent (Angstrom): ")
     auto_delta = (delta < 0.)
 
     new_positions_adsorbent = []
@@ -676,10 +701,14 @@ Method of reference height of substrate
 1) {side_label_sub} atom in substrate
 2) selected atom in substrate
 3) average height from atoms in substrate""")
+        # substrate_idx is the substrate atom whose vdW radius is used when the
+        # distance is defined automatically.
+        outermost_idx = np.argmax(positions_substrate[:, 2]) if side == 1 else np.argmin(positions_substrate[:, 2])
         while True:
             option_height = input("Enter choice: ")
             if option_height == '1':
-                z_substrate = np.max(positions_substrate[:, 2]) if side == 1 else np.min(positions_substrate[:, 2])
+                substrate_idx = outermost_idx
+                z_substrate = positions_substrate[substrate_idx, 2]
                 break
             elif option_height == '2':
                 while True:
@@ -690,10 +719,15 @@ Method of reference height of substrate
                         print("ERROR! WRONG No. of atom in substrate!")
                     except ValueError:
                         print("ERROR! Invalid input! Please enter a number.")
-                z_substrate = positions_substrate[select_substrate - 1, 2]
+                substrate_idx = select_substrate - 1
+                z_substrate = positions_substrate[substrate_idx, 2]
                 break
             elif option_height == '3':
+                substrate_idx = outermost_idx
                 z_substrate = np.mean(positions_substrate[:, 2])
+                if auto_delta:
+                    print(f"REMIND! Auto distance uses the vdW radius of the {side_label_sub} atom "
+                          f"({species_substrate[substrate_idx]}), measured from the average height.")
                 break
             else:
                 print("ERROR! Choose again")
@@ -705,7 +739,6 @@ Method of reference height of substrate
         reference_adsorbent[2] = ref_z
 
         if auto_delta:
-            substrate_idx = np.argmax(positions_substrate[:, 2]) if side == 1 else np.argmin(positions_substrate[:, 2])
             delta = get_vdw_radius(species_substrate[substrate_idx]) + get_vdw_radius(species_adsorbent[reference_idx])
             print(f"Auto-defined distance for adsorbent {n+1:>2}: {delta:.3f} Angstrom "
                   f"({species_substrate[substrate_idx]}-{species_adsorbent[reference_idx]} vdW radii)")
@@ -834,12 +867,7 @@ def place_around(lattice_matrix_substrate, total_atoms_substrate, positions_subs
             print("ERROR! Invalid input! Please enter a number.")
 
     # Input radial distance (shared by all targets; negative = auto from vdW radii)
-    while True:
-        delta = input("Enter radial distance from target atom (Angstrom): ")
-        if delta.lstrip('-').replace('.', '', 1).isdigit():
-            delta = float(delta)
-            break
-        print("ERROR! Distance must be number")
+    delta = input_distance("Enter radial distance from target atom (Angstrom): ")
     auto_delta = (delta < 0.)
 
     z_mean = np.mean(positions_substrate[:, 2])
@@ -983,44 +1011,55 @@ def rotation_matrix(i, angle_step):
 
 
 def select_direction():
-    """Prompt the user to select which Cartesian directions to fix in Selective Dynamics.
+    """Prompt the user to select which directions to fix in Selective Dynamics.
 
-    Accepts free-format input of direction indexes (1=x, 2=y, 3=z),
-    hyphen-separated ranges, and 'all'. Loops until a valid non-empty
-    selection is entered.
+    The output POSCAR is written in Direct coordinates, so index 1/2/3 sets the
+    flag of the a/b/c lattice direction. Accepts free-format input: single
+    indexes (e.g. '1'), ranges (e.g. '1-3' or '3-1'), and the keyword 'all'.
+    Any invalid token rejects the whole line and the prompt is repeated, so a
+    partly valid line (e.g. '1 x') is never accepted as just '1'. Duplicates
+    are removed.
 
     Returns
     -------
-    fix_coordinates : list[int] — 0-based direction indexes to fix (subset of [0, 1, 2])
+    fix_coordinates : list[int] — 0-based flag column indexes (subset of [0, 1, 2])
     """
 
     print("""
-Input the direction index to fix (1 to 3):
-1) x direction
-2) y direction
-3) z direction
+Input the lattice direction index to fix (1 to 3):
+1) a direction
+2) b direction
+3) c direction
 (Free-format input, e.g., 1 3 1-3 all)""")
     while True:
         fix_coordinates = []
+        valid = True
+
         for coordinate in input().split():
-            if 'all' in coordinate.lower():
-                fix_coordinates = [0, 1, 2]
-                break
+            if coordinate.lower() == 'all':
+                fix_coordinates.extend([0, 1, 2])
             elif '-' in coordinate:
                 try:
                     start, end = map(int, coordinate.split('-'))
-                    fix_coordinates.extend(range(start - 1, end))
                 except ValueError:
-                    print("ERROR! Invalid range format! Try again.")
-            elif coordinate.isnumeric():
+                    print(f"ERROR! '{coordinate}' is not a valid range. Try again.")
+                    valid = False
+                    break
+                low, high = min(start, end), max(start, end)
+                fix_coordinates.extend(range(low - 1, high))
+            elif coordinate.isdecimal():
                 fix_coordinates.append(int(coordinate) - 1)
             else:
-                print("ERROR! Invalid direction format! Try again.")
+                print(f"ERROR! '{coordinate}' is not a direction index. Try again.")
+                valid = False
+                break
 
+        if not valid:
+            continue
+        fix_coordinates = list(dict.fromkeys(fix_coordinates))
         if fix_coordinates and all(0 <= idx < 3 for idx in fix_coordinates):
             return fix_coordinates
-        else:
-            print("ERROR! Directions must be between 1 and 3. Try again.")
+        print("ERROR! Directions must be between 1 and 3. Try again.")
 
 
 def main():
