@@ -409,66 +409,73 @@ def write_POSCAR(filepath, lattice_matrix, elements, atom_counts, positions_cart
             o.write(f"   {labels[i]:>6s}\n")
 
 
-def compute_image_offsets(lattice_matrix):
-    """Pre-compute all 27 periodic image translation vectors.
+def minimum_image_distances(diff_cartesian, lattice_matrix):
+    """Return the exact minimum-image length of each displacement vector.
 
-    Generates vectors k*a + l*b + m*c for k, l, m in {-1, 0, 1},
-    covering the origin cell and all 26 neighbouring cells.
-    Used to find the minimum-image distance under periodic boundary conditions.
+    Each vector is first wrapped to fractional components in [-0.5, 0.5).
+    For a strongly skewed cell the nearest image can still lie more than one
+    cell away, so all images within the range that can possibly be shorter
+    are checked: an image k gives a shorter vector only if
+    |f_i + k_i| <= |d| |b_i| for every axis, where b_i are the reciprocal
+    vectors (without 2 pi), so |k_i| <= ceil(|d|max |b_i| + 0.5). For normal
+    cells this is the usual 27-image search.
 
     Parameters
     ----------
-    lattice_matrix : (3, 3) ndarray, Cartesian lattice vectors (Angstrom)
+    diff_cartesian : np.ndarray, shape (M, 3) — displacement vectors in Å
+    lattice_matrix : np.ndarray, shape (3, 3) — row vectors of the lattice in Å
 
     Returns
     -------
-    image_offsets : (27, 3) ndarray, translation vectors in Cartesian coordinates
+    np.ndarray, shape (M,) — minimum-image distances in Å
     """
 
-    klm = np.array([[k, l, m] for k in range(-1, 2)
-                               for l in range(-1, 2)
-                               for m in range(-1, 2)])
+    inverse = np.linalg.inv(lattice_matrix)
+    diff_direct = diff_cartesian @ inverse
+    diff_direct -= np.round(diff_direct)
+    diff_wrapped = diff_direct @ lattice_matrix
+    if len(diff_wrapped) == 0:
+        return np.zeros(0)
 
-    return klm @ lattice_matrix
+    radius = np.max(np.linalg.norm(diff_wrapped, axis=1))
+    reciprocal_lengths = np.linalg.norm(inverse, axis=0)   # |b_i|, columns of L^-1
+    n_max = np.ceil(radius * reciprocal_lengths + 0.5).astype(int)
+    klm = np.array([[k, l, m] for k in range(-n_max[0], n_max[0] + 1)
+                              for l in range(-n_max[1], n_max[1] + 1)
+                              for m in range(-n_max[2], n_max[2] + 1)])
+    image_offsets = klm @ lattice_matrix
+
+    images = diff_wrapped[:, np.newaxis, :] + image_offsets[np.newaxis, :, :]
+    return np.linalg.norm(images, axis=2).min(axis=1)
 
 
-def min_image_distance(position_i, position_j, image_offsets):
+def min_image_distance(position_i, position_j, lattice_matrix):
     """Compute the minimum-image distance between two atomic positions.
-
-    Adds all 27 image offsets to the displacement vector and returns
-    the shortest distance, accounting for periodic boundary conditions.
 
     Parameters
     ----------
-    position_i    : (3,) ndarray, Cartesian position of atom i (Angstrom)
-    position_j    : (3,) ndarray, Cartesian position of atom j (Angstrom)
-    image_offsets : (27, 3) ndarray, periodic image translation vectors
+    position_i     : (3,) ndarray, Cartesian position of atom i (Angstrom)
+    position_j     : (3,) ndarray, Cartesian position of atom j (Angstrom)
+    lattice_matrix : (3, 3) ndarray, Cartesian lattice vectors (Angstrom)
 
     Returns
     -------
     float : minimum-image distance in Angstrom
     """
 
-    diff = position_j - position_i                   # (3,)
-    diff_offset = diff[np.newaxis, :] + image_offsets # (27, 3)
+    diff = (np.asarray(position_j) - np.asarray(position_i))[np.newaxis, :]   # (1, 3)
 
-    return np.linalg.norm(diff_offset, axis=1).min()
+    return minimum_image_distances(diff, lattice_matrix)[0]
 
 
-def min_image_distances(position_reference, positions_others, image_offsets):
+def min_image_distances(position_reference, positions_others, lattice_matrix):
     """Compute minimum-image distances from one reference atom to many others.
-
-    Vectorised over N atoms using broadcasting:
-      diff         : (N, 3)
-      diff_offset  : (N, 27, 3)  via (N, 1, 3) + (1, 27, 3)
-      distances    : (N, 27)
-      result       : (N,) minimum over 27 images per atom
 
     Parameters
     ----------
     position_reference : (3,) ndarray, Cartesian position of the reference atom
     positions_others   : (N, 3) ndarray, Cartesian positions of N other atoms
-    image_offsets      : (27, 3) ndarray, periodic image translation vectors
+    lattice_matrix     : (3, 3) ndarray, Cartesian lattice vectors (Angstrom)
 
     Returns
     -------
@@ -476,9 +483,8 @@ def min_image_distances(position_reference, positions_others, image_offsets):
     """
 
     diff = positions_others - position_reference                         # (N, 3)
-    diff_offset = diff[:, np.newaxis, :] + image_offsets[np.newaxis, :, :] # (N, 27, 3)
 
-    return np.linalg.norm(diff_offset, axis=2).min(axis=1)              # (N,)
+    return minimum_image_distances(diff, lattice_matrix)                # (N,)
 
 
 def select_index(total_atoms, species, prompt=None, allow_all=True):
@@ -558,7 +564,7 @@ Input element-symbol and/or atom-indexes to choose ({1:>3} to {total_atoms:>3})
     return selected_atoms
 
 
-def one_to_all(total_atoms, positions_cartesian, labels, image_offsets):
+def one_to_all(total_atoms, positions_cartesian, labels, lattice_matrix):
     """Method 1: compute distances from one selected atom to all other atoms.
 
     Writes two output files:
@@ -570,7 +576,7 @@ def one_to_all(total_atoms, positions_cartesian, labels, image_offsets):
     total_atoms         : int, total number of atoms
     positions_cartesian : (N, 3) ndarray, Cartesian atomic positions (Angstrom)
     labels              : list of str, atom labels (e.g. 'Fe001')
-    image_offsets       : (27, 3) ndarray, periodic image translation vectors
+    lattice_matrix      : (3, 3) ndarray, Cartesian lattice vectors (Angstrom)
     """
 
     while True:
@@ -592,7 +598,7 @@ def one_to_all(total_atoms, positions_cartesian, labels, image_offsets):
     other_positions = positions_cartesian[mask]
     other_labels = [labels[i] for i in range(total_atoms) if i != index_select]
 
-    min_distances = min_image_distances(positions_cartesian[index_select], other_positions, image_offsets)
+    min_distances = min_image_distances(positions_cartesian[index_select], other_positions, lattice_matrix)
     pair = [(labels[index_select], lbl) for lbl in other_labels]
 
     with open('distance-unsorted.dat', 'w') as o:
@@ -612,7 +618,7 @@ def one_to_all(total_atoms, positions_cartesian, labels, image_offsets):
         o.write(f"      Average   {np.mean(min_distances):>12.8f}\n")
 
 
-def atom_pairs(total_atoms, positions_cartesian, labels, image_offsets):
+def atom_pairs(total_atoms, positions_cartesian, labels, lattice_matrix):
     """Method 2: compute distances between user-specified atom pairs.
 
     Prompts for the number of pairs, then for each pair prompts for
@@ -624,7 +630,7 @@ def atom_pairs(total_atoms, positions_cartesian, labels, image_offsets):
     total_atoms         : int, total number of atoms
     positions_cartesian : (N, 3) ndarray, Cartesian atomic positions (Angstrom)
     labels              : list of str, atom labels (e.g. 'Fe001')
-    image_offsets       : (27, 3) ndarray, periodic image translation vectors
+    lattice_matrix      : (3, 3) ndarray, Cartesian lattice vectors (Angstrom)
     """
 
     while True:
@@ -677,7 +683,7 @@ def atom_pairs(total_atoms, positions_cartesian, labels, image_offsets):
                 print("  ERROR! Invalid input! Please enter a number.")
                 continue
 
-        min_distance = min_image_distance(positions_cartesian[idx1], positions_cartesian[idx2], image_offsets)
+        min_distance = min_image_distance(positions_cartesian[idx1], positions_cartesian[idx2], lattice_matrix)
         pair.append((labels[idx1], labels[idx2]))
         distances.append(min_distance)
 
@@ -725,7 +731,7 @@ def unwrap(positions_direct):
     return reference, unwrapped
 
 
-def atom_molecule(lattice_matrix, total_atoms, positions_cartesian, species, labels, image_offsets):
+def atom_molecule(lattice_matrix, total_atoms, positions_cartesian, species, labels):
     """Method 3: compute distances from selected atoms to molecule centroids.
 
     For each pair, prompts for a reference atom and a group of atoms
@@ -742,7 +748,6 @@ def atom_molecule(lattice_matrix, total_atoms, positions_cartesian, species, lab
     positions_cartesian : (N, 3) ndarray, Cartesian atomic positions (Angstrom)
     species             : list of str, element symbol for each atom
     labels              : list of str, atom labels (e.g. 'Fe001')
-    image_offsets       : (27, 3) ndarray, periodic image translation vectors
     """
 
     digits = len(str(total_atoms)) + 1
@@ -790,7 +795,7 @@ def atom_molecule(lattice_matrix, total_atoms, positions_cartesian, species, lab
         targets_direct = cartesian_to_direct(lattice_matrix, positions_cartesian[targets])
         _, unwrapped = unwrap(targets_direct)
         target_site = direct_to_cartesian(lattice_matrix, np.mean(unwrapped, axis=0))  # centroid (3,)
-        min_distance = min_image_distance(positions_cartesian[index_select], target_site, image_offsets)
+        min_distance = min_image_distance(positions_cartesian[index_select], target_site, lattice_matrix)
         pair.append((labels[index_select], str(i + 1).zfill(digits)))
         distances.append(min_distance)
 
@@ -926,8 +931,6 @@ def main():
         print(f"        Regrouped structure written to: {mapped_file}")
 
 
-    image_offsets = compute_image_offsets(poscar["lattice_matrix"])
-
     print("""
 Choices of calculating distance
  1) Between selected atom and all other atoms
@@ -938,13 +941,13 @@ Choices of calculating distance
     while True:
         method = input("Enter choice : ")
         if method == '1':
-            one_to_all(poscar["total_atoms"], mapping["positions_cartesian"], labels, image_offsets)
+            one_to_all(poscar["total_atoms"], mapping["positions_cartesian"], labels, poscar["lattice_matrix"])
             break
         elif method == '2':
-            atom_pairs(poscar["total_atoms"], mapping["positions_cartesian"], labels, image_offsets)
+            atom_pairs(poscar["total_atoms"], mapping["positions_cartesian"], labels, poscar["lattice_matrix"])
             break
         elif method == '3':
-            atom_molecule(poscar["lattice_matrix"], poscar["total_atoms"], mapping["positions_cartesian"], mapping["species"], labels, image_offsets)
+            atom_molecule(poscar["lattice_matrix"], poscar["total_atoms"], mapping["positions_cartesian"], mapping["species"], labels)
             break
         elif method == '4':
             z_distance(poscar["lattice_matrix"], poscar["total_atoms"], mapping["positions_cartesian"], mapping["species"])
