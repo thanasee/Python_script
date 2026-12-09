@@ -148,31 +148,19 @@ def get_std_atomic_mass(symbol):
     return mass
 
 
-def count_steps(xml_path):
+def scan_vasprun(xml_path):
     """
-    Count the number of ionic steps (calculation blocks) in a vasprun.xml.
+    Read atom species, counts, SYSTEM tag and the number of ionic steps
+    from a vasprun.xml in one streaming pass.
 
-    Parameters
-    ----------
-    xml_path : str
-        Path to vasprun.xml.
+    The file is read with iterparse and every finished top-level element is
+    dropped right away, so memory stays small even for multi-GB AIMD files.
+    The SYSTEM tag is the first <i name="SYSTEM"> in the file (the INCAR
+    copy), and species come from atominfo/array[@name="atomtypes"].
 
-    Returns
-    -------
-    int
-        Number of <calculation> elements found.
-    """
-    count = 0
-    for event, elem in ET.iterparse(xml_path, events=('end',)):
-        if elem.tag == 'calculation':
-            count += 1
-            elem.clear()
-    return count
-
-
-def read_species_info(xml_path):
-    """
-    Read atom species, counts, and SYSTEM tag from a vasprun.xml.
+    A file that ends early (e.g. a job that is still running or was killed)
+    is accepted with a WARNING: only the complete <calculation> blocks are
+    counted. A file that ends before atominfo stops the script with ERROR!.
 
     Parameters
     ----------
@@ -192,37 +180,59 @@ def read_species_info(xml_path):
             Total number of atoms.
         ntyp : int
             Number of atom types.
+        steps : int
+            Number of complete <calculation> elements (ionic steps).
     """
-    tree = ET.parse(xml_path)
-    root = tree.getroot()
-
-    # SYSTEM tag
-    system = ''
-    for item in root.iter('i'):
-        if item.get('name') == 'SYSTEM':
-            system = (item.text or '').strip()[:40]
-            break
-
-    # Element symbols and counts from atominfo/array[@name="atomtypes"]
+    system   = None
     elements = []
     counts   = []
-    atomtypes = root.find('.//atominfo/array[@name="atomtypes"]/set')
-    if atomtypes is not None:
-        for rc in atomtypes.findall('rc'):
-            fields = rc.findall('c')
-            if len(fields) >= 2:
-                counts.append(int(fields[0].text.strip()))
-                elements.append(fields[1].text.strip())
+    steps    = 0
+    found_atominfo = False
+    root = None
 
-    nions = sum(counts)
-    ntyp  = len(elements)
+    with open(xml_path, 'rb') as fh:
+        try:
+            for event, elem in ET.iterparse(fh, events=('start', 'end')):
+                if event == 'start':
+                    if root is None:
+                        root = elem
+                    continue
+
+                if elem.tag == 'i' and system is None and elem.get('name') == 'SYSTEM':
+                    system = (elem.text or '').strip()[:40]
+                elif elem.tag == 'atominfo':
+                    found_atominfo = True
+                    atomtypes = elem.find('array[@name="atomtypes"]/set')
+                    if atomtypes is not None:
+                        for rc in atomtypes.findall('rc'):
+                            fields = rc.findall('c')
+                            if len(fields) >= 2:
+                                counts.append(int(fields[0].text.strip()))
+                                elements.append(fields[1].text.strip())
+                elif elem.tag == 'calculation':
+                    steps += 1
+
+                # Drop finished top-level elements (incar, atominfo, calculation, ...)
+                if root is not None and elem in root:
+                    root.remove(elem)
+        except ET.ParseError:
+            if not found_atominfo:
+                print("ERROR!\nFile: {} ends before the atominfo block.".format(xml_path))
+                exit(1)
+            print("WARNING! {} is incomplete (job still running or stopped?). "
+                  "Using its {} complete ionic steps.".format(xml_path, steps))
+
+    if not found_atominfo or len(elements) == 0:
+        print("ERROR!\nFile: {} has no atominfo/atomtypes block.".format(xml_path))
+        exit(1)
 
     return {
         'elements': elements,
         'counts'  : counts,
-        'system'  : system,
-        'nions'   : nions,
-        'ntyp'    : ntyp,
+        'system'  : system if system is not None else '',
+        'nions'   : sum(counts),
+        'ntyp'    : len(elements),
+        'steps'   : steps,
     }
 
 
@@ -236,7 +246,7 @@ def build_global_meta(info_list, xml_paths):
     Parameters
     ----------
     info_list : list of dict
-        Output of read_species_info() for each file.
+        Output of scan_vasprun() for each file.
     xml_paths : list of str
         File paths, used in warning messages.
 
@@ -482,12 +492,16 @@ def parse_stress(calc):
     return stress_diag, stress_offdiag
 
 
-def iter_calculations(xml_path, skip, stride):
+def iter_calculations(xml_path, skip, stride, max_steps):
     """
     Iterate over ionic steps in a vasprun.xml, yielding parsed config dicts.
 
-    Uses iterparse for memory-efficient streaming. Steps before `skip` and
-    steps not on the stride grid are discarded.
+    Uses iterparse for memory-efficient streaming: every finished top-level
+    element is removed from the tree right after use. Steps before `skip`
+    and steps not on the stride grid are discarded. Reading stops after
+    `max_steps` steps (the count from scan_vasprun), so the number of
+    configurations always matches the ML_AB header, even if the file grew
+    or ends early.
 
     Parameters
     ----------
@@ -497,6 +511,8 @@ def iter_calculations(xml_path, skip, stride):
         Number of ionic steps to skip at the start (0-indexed).
     stride : int
         Yield every stride-th step after skip (stride=1 yields all).
+    max_steps : int
+        Number of ionic steps to read (from scan_vasprun).
 
     Yields
     ------
@@ -509,25 +525,40 @@ def iter_calculations(xml_path, skip, stride):
         stress_offdiag : list of float           — [XY, YZ, ZX] kbar
     """
     step = 0
-    for event, elem in ET.iterparse(xml_path, events=('end',)):
-        if elem.tag != 'calculation':
-            continue
-        if step >= skip and (step - skip) % stride == 0:
-            lat  = parse_lattice(elem)
-            pos  = parse_positions(elem, lat)
-            eng  = parse_energy(elem)
-            frc  = parse_forces(elem)
-            sd, so = parse_stress(elem)
-            yield {
-                'lattice'       : lat,
-                'positions'     : pos,
-                'energy'        : eng,
-                'forces'        : frc,
-                'stress_diag'   : sd,
-                'stress_offdiag': so,
-            }
-        step += 1
-        elem.clear()
+    root = None
+    if step >= max_steps:
+        return
+    with open(xml_path, 'rb') as fh:
+        try:
+            for event, elem in ET.iterparse(fh, events=('start', 'end')):
+                if event == 'start':
+                    if root is None:
+                        root = elem
+                    continue
+                if elem.tag == 'calculation':
+                    if step >= skip and (step - skip) % stride == 0:
+                        lat  = parse_lattice(elem)
+                        pos  = parse_positions(elem, lat)
+                        eng  = parse_energy(elem)
+                        frc  = parse_forces(elem)
+                        sd, so = parse_stress(elem)
+                        yield {
+                            'lattice'       : lat,
+                            'positions'     : pos,
+                            'energy'        : eng,
+                            'forces'        : frc,
+                            'stress_diag'   : sd,
+                            'stress_offdiag': so,
+                        }
+                    step += 1
+                # Drop finished top-level elements to keep memory flat
+                if root is not None and elem in root:
+                    root.remove(elem)
+                if step >= max_steps:
+                    return
+        except ET.ParseError:
+            # Incomplete file: scan_vasprun already warned; keep complete steps only
+            return
 
 
 def _fmt_blocked(values, fmt, per_line=3):
@@ -607,7 +638,7 @@ def write_config(f, idx, cfg, info):
     cfg : dict
         Parsed config dict from iter_calculations().
     info : dict
-        Species info dict from read_species_info() for this file.
+        Species info dict from scan_vasprun() for this file.
     """
     lattice_str  = '\n'.join(_fmt_vec3(v) for v in cfg['lattice'])
     pos_str      = '\n'.join(_fmt_vec3(p) for p in cfg['positions'])
@@ -701,17 +732,18 @@ def write_header(f, meta, n_configs):
 
 def write_MLAB(xml_paths, info_list, meta, skip, stride, outfile='ML_AB'):
     """
-    Collect all configurations and write a complete ML_AB file.
+    Write a complete ML_AB file, streaming configurations to disk.
 
-    Streams configurations from each vasprun.xml via iter_calculations(),
-    collects them in memory, then writes the header followed by all configs.
+    The number of configurations is known from the pre-scan, so the header
+    is written first and each configuration is written as soon as it is
+    parsed; only one configuration is held in memory at a time.
 
     Parameters
     ----------
     xml_paths : list of str
         Paths to vasprun.xml files.
     info_list : list of dict
-        Species info from read_species_info() for each file.
+        Species info from scan_vasprun() for each file.
     meta : dict
         Global metadata from build_global_meta().
     skip : int
@@ -721,20 +753,19 @@ def write_MLAB(xml_paths, info_list, meta, skip, stride, outfile='ML_AB'):
     outfile : str
         Output filename (default 'ML_AB').
     """
-    # Collect all (cfg, info) pairs
-    all_configs = []
-    for xml_path, info in zip(xml_paths, info_list):
-        for cfg in iter_calculations(xml_path, skip, stride):
-            all_configs.append((cfg, info))
-
-    n_configs = len(all_configs)
+    n_configs = sum(len(range(skip, info['steps'], stride)) for info in info_list)
 
     print("Writing {} ...".format(outfile), end=' ', flush=True)
+    idx = 0
     with open(outfile, 'w') as f:
         write_header(f, meta, n_configs)
-        for idx, (cfg, info) in enumerate(all_configs, 1):
-            write_config(f, idx, cfg, info)
+        for xml_path, info in zip(xml_paths, info_list):
+            for cfg in iter_calculations(xml_path, skip, stride, info['steps']):
+                idx += 1
+                write_config(f, idx, cfg, info)
     print("done.")
+    if idx != n_configs:
+        print("WARNING! Wrote {} configurations but the header says {}.".format(idx, n_configs))
 
 
 def main():
@@ -750,15 +781,9 @@ def main():
             print("ERROR!\nFile: {} does not exist.".format(path))
             exit(1)
 
-    # Count steps (fast pre-scan)
-    step_counts = []
-    for path in xml_paths:
-        step_counts.append(count_steps(path))
-
-    # Read species info per file
-    info_list = []
-    for path in xml_paths:
-        info_list.append(read_species_info(path))
+    # Pre-scan: species info and number of ionic steps, one streaming pass per file
+    info_list = [scan_vasprun(path) for path in xml_paths]
+    step_counts = [info['steps'] for info in info_list]
 
     # Build global metadata (union elements, warn on mismatch)
     meta = build_global_meta(info_list, xml_paths)
