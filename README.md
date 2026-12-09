@@ -42,10 +42,10 @@ The corrected IFC2 replaces the input in the same format (HDF5 or text) and layo
 #### `calRMS.py`
 **Inspired by:** [ACS Appl. Energy Mater. 2022, 5, 11, 14522–14530](https://doi.org/10.1021/acsaem.2c03141)
 
-RMS of each 3×3 IFC2 block in `FORCE_CONSTANTS` against the minimum-image interatomic distance, to show how IFC2 decays with distance.
+RMS of each 3×3 IFC2 block in `FORCE_CONSTANTS` against the minimum-image interatomic distance in the supercell (`SPOSCAR`), to show how IFC2 decays with distance.
 
 ```
-Usage: calRMS.py <POSCAR> <FORCE_CONSTANTS>
+Usage: calRMS.py <SPOSCAR> <FORCE_CONSTANTS>
 ```
 
 **Output:** `RMS_A-B.dat` per element pair — distance (Å), RMS (eV/Å<sup>2</sup>), sorted by distance.
@@ -195,7 +195,7 @@ Usage: vaspMechanics.py <POSCAR> <OUTCAR>
 
 Mechanical stability is checked right after `Elastic.dat` is written; an unstable structure stops the script.
 
-- **2D** (N/m): lattice type; angle-dependent Young's modulus E(θ), Poisson's ratio ν(θ) and shear modulus G(θ) → `Elastic.dat`, `Young.dat`, `Poisson.dat`, `Shear.dat`, `Extreme.dat`
+- **2D** (N/m, vacuum along c, layer in the xy plane): lattice type from the spglib layer group; the 2D tensor is averaged over the layer-group operations (`SYMPREC` = 10<sup>−3</sup> Å), and this tensor is written to `Elastic.dat` and used for stability and the angle-dependent Young's modulus E(θ), Poisson's ratio ν(θ) and shear modulus G(θ) → `Elastic.dat`, `Young.dat`, `Poisson.dat`, `Shear.dat`, `Extreme.dat`. Without layer-group support in spglib, the lattice type comes from the cell shape and the tensor is used as read.
 - **3D** (GPa): crystal system (spglib); Voigt-Reuss-Hill bulk and shear moduli, E, ν, P-wave modulus, Lamé parameter, Pugh's ratio, sound velocities, Debye temperature, anisotropy indices (A<sub>U</sub>, A<sub>B</sub>, A<sub>G</sub>, A<sub>1–3</sub>) → `Elastic.dat`, `Mechanics.dat`, `Anisotropy.dat`
 
 #### `ElasticTensor2D.py`
@@ -207,9 +207,9 @@ Usage: ElasticTensor2D.py pre  <structure file>   # Generate strained POSCARs
        ElasticTensor2D.py post                    # Fit energies/stresses and extract constants
 ```
 
-**`pre`:** asks for the method (saved to `METHOD`), detects the 2D lattice type and writes `unstrain/POSCAR` and `<strain set>/strain<±δ>/POSCAR` for 9 strains from −2% to +2% (F = I + ε, fractional coordinates kept). Strain sets: energy — `C11`, `C22`, `C11_C22_2C12`, `C66` (+ `C11_C66_2C16`, `C22_C66_2C26` for oblique cells); stress — `C11`, `C22`, `C66`.
+**`pre`:** asks for the method (saved to `METHOD`), detects the 2D lattice type from the spglib layer group (vacuum along c, layer in the xy plane) and writes `unstrain/POSCAR` and `<strain set>/strain<±δ>/POSCAR` for the 8 non-zero strains from −2% to +2% (F = I + ε, fractional coordinates kept); `unstrain/` is the zero-strain point of every set, so run VASP there too. Strain sets: energy — `C11`, `C22`, `C11_C22_2C12`, `C66` (+ `C11_C66_2C16`, `C22_C66_2C26` when the symmetry allows C16 and C26 in the cell's orientation, e.g. oblique cells or a centered-rectangular cell in its rhombic form); stress — `C11`, `C22`, `C66`.
 
-**`post`:** reads energies or stresses from each `OUTCAR` (a set with a missing or unconverged run is skipped), fits a quadratic (energy) or a line (stress; needs ENCUT ≈ 1.3 × ENMAX, tensor symmetrized), checks stability and writes E(θ), ν(θ), G(θ) for stable results. A failed or unstable method does not stop the other.
+**`post`:** reads energies or stresses from each `OUTCAR` (relaxations must reach the required accuracy, static NSW = 0 runs a converged electronic loop; a set with a missing or unconverged run is skipped; an older `<set>/strain+0.000/` is used if present), fits a quadratic (energy) or a line (stress; needs ENCUT ≈ 1.3 × ENMAX), averages the tensor over the layer-group operations (`SYMPREC` = 10<sup>−3</sup> Å), checks stability and writes E(θ), ν(θ), G(θ) for stable results. A failed or unstable method does not stop the other.
 
 **Output:** `StrainVsEnergy_<set>.dat`, `StrainVsStress_<set>.dat`, `Elastic.dat`, `Young.dat`, `Poisson.dat`, `Shear.dat` — with a `_<method>` suffix, plus `Elastic_compare.dat`, when both methods are used.
 
@@ -298,7 +298,7 @@ Usage: vaspVacuum.py <POSCAR> <output POSCAR>
 
 #### `vaspMirror.py`
 
-Reflects the atoms across the XY, XZ or YZ plane; the lattice is unchanged.
+Reflects the structure (lattice and atoms) across the XY, XZ or YZ plane. The lattice vector most along the mirror normal is reversed so the cell stays right-handed; for an axis-aligned cell the lattice is unchanged.
 
 ```
 Usage: vaspMirror.py <POSCAR> <output POSCAR>
@@ -342,6 +342,17 @@ Builds a supercell from a 3-value (diagonal) or 9-value integer matrix, read fro
 Usage: vaspSupercell.py <POSCAR> <output POSCAR>
 ```
 
+#### `vaspUnitcell.py`
+**Inspired by:** [VASPKIT](https://vaspkit.com/)
+
+Converts a primitive cell to the conventional cell, or a conventional cell (or supercell) to the spglib standard primitive cell (as VASPKIT task 602), with a along x and b in the xy plane; the detected input type is printed.
+
+```
+Usage: vaspUnitcell.py <POSCAR> <output POSCAR>
+```
+
+The conventional cell is the spglib standard one (`SYMPREC` = 10<sup>−5</sup> Å), with hexagonal and trigonal cells made rectangular (a, a + 2b, c); a warning is printed above 50 atoms. The cell is built from the input lattice vectors by an exact fractional matrix, so no numerical noise is added; the input positions are kept (not symmetrized), and a new vector parallel to an input vector keeps its slot (e.g. the vacuum vector).
+
 #### `vaspStack.py`
 
 Generates bilayers from one monolayer, for every flip × rotation × shift allowed by its 2D lattice.
@@ -353,9 +364,11 @@ Usage: vaspStack.py <POSCAR>
 | Lattice | Shifts | Rotations | Flips |
 |---|---|---|---|
 | hexagonal | AA, AB, AB′ | 0, 60, 120, 180° | F<sub>0</sub>, F<sub>z</sub> |
-| square | AA, AB, AC | 0, 90, 180° | F<sub>0</sub>, F<sub>z</sub>, F<sub>x</sub>, F<sub>xy</sub> |
-| rectangular | AA, AB<sub>x</sub>, AB<sub>y</sub>, AC | 0, 180° | F<sub>0</sub>, F<sub>z</sub>, F<sub>x</sub>, F<sub>y</sub>, F<sub>xy</sub> |
+| square | AA, AB, AC | 0, 90, 180° | F<sub>0</sub>, F<sub>z</sub>, F<sub>x</sub>, F<sub>xy</sub> (R90 only) |
+| rectangular | AA, AB<sub>x</sub>, AB<sub>y</sub>, AC | 0, 180° | F<sub>0</sub>, F<sub>z</sub>, F<sub>x</sub> |
 | oblique | AA, AB<sub>x</sub>, AB<sub>y</sub>, AC | 0, 180° | F<sub>0</sub>, F<sub>z</sub> |
+
+Flip/rotation pairs that give the same bilayer as an earlier pair are skipped with a `REMIND!` (F<sub>y</sub> R0 = F<sub>x</sub> R180, F<sub>xy</sub> R0 = F<sub>0</sub> R180, F<sub>xy</sub> R180 = F<sub>0</sub> R0), giving 16, 30, 24 and 16 bilayers. Rotations are clockwise seen from +z.
 
 The interlayer gap is the sum of the vdW radii of the two facing atoms, recomputed after each flip. A warning is printed if the cell is too short along c.
 
@@ -466,7 +479,7 @@ Writes image folders `00`, `01`, … between two endpoints, by [IDPP](https://do
 Usage: vaspNEB.py <initial POSCAR> <final POSCAR> <N_images> [-linear]
 ```
 
-`N_images` counts intermediate images (at most 98). The endpoints must have the same elements and atom counts; if their lattices differ, the cell is interpolated too. Each image is optimized on the IDPP surface separately (no spring forces), giving an initial path. Flags come from the initial POSCAR.
+`N_images` counts intermediate images (at most 98). The endpoints must have the same elements and atom counts; if their lattices differ, the cell is interpolated too. Each image is optimized on the IDPP surface separately (no spring forces), giving an initial path. Flags come from the initial POSCAR; coordinates flagged F stay on the linear path during IDPP.
 
 #### `analyzeNEB.py`
 **Inspired by:** [VTST scripts](https://theory.cm.utexas.edu/vtsttools/scripts.html)
@@ -486,6 +499,7 @@ Usage: analyzeNEB.py [nj]
 ### 7. Charge Density Analysis
 
 #### `vaspCharge.py`
+**Inspired by:** [VASPKIT](https://vaspkit.com/)
 
 One of ten tasks on a CHGCAR, CHG or PARCHG (non-collinear files are not supported).
 
@@ -507,6 +521,7 @@ Usage: vaspCharge.py <CHGCAR>
 `.vasp` files keep VASP's ρ·V<sub>cell</sub> and have no augmentation block (for visualization, not restarts). Densities in `.grd` and `.dat` files are in e/Å<sup>3</sup>; `.grd` files can be plotted with `plotGrid.py`.
 
 #### `vaspChargeDiff.py`
+**Inspired by:** [VASPKIT](https://vaspkit.com/)
 
 Charge-density difference Δρ = ρ<sub>AB</sub> − ρ<sub>A</sub> − ρ<sub>B</sub> from a combined system and its two fragments in the same cell.
 
@@ -514,7 +529,7 @@ Charge-density difference Δρ = ρ<sub>AB</sub> − ρ<sub>A</sub> − ρ<sub>B
 Usage: vaspChargeDiff.py <CHGCAR_AB> <CHGCAR_A> <CHGCAR_B>
 ```
 
-The grids must match; a lattice mismatch only warns. For ISPIN = 2, only the total density is used.
+The grids must match; a lattice mismatch only warns. For ISPIN = 2 and non-collinear files, only the total density (first block) is used.
 
 **Output:** `CHGDIFF.vasp`
 
@@ -550,7 +565,7 @@ Writes an initial `MAGMOM` from the POSCAR composition into `INCAR`.
 Usage: vaspMagmom.py <POSCAR>
 ```
 
-Default moments are magnetic (above 0.6) for the 3d, 4d and 5d transition metals (Sc–Cu, Y–Ag, Hf–Au), the lanthanides Ce–Yb and U, and 0.6 for every other element. An element with default 0.6 and only one atom gets its free-atom unpaired-electron count. Moments follow the POSCAR order as `count*value`. An existing `INCAR` is edited in place (`MAGMOM` set, `NUPDOWN` removed, `ISPIN = 2`); otherwise a spin-polarized template is written.
+Default moments are magnetic (above 0.6) for the 3d, 4d and 5d transition metals (Sc–Cu, Y–Ag, Hf–Au), the lanthanides Ce–Yb and U, and 0.6 for every other element. An element with default 0.6 and only one atom gets its free-atom unpaired-electron count. Moments follow the POSCAR order as `count*value`. An existing `INCAR` is edited in place (`MAGMOM` set, `NUPDOWN` removed, `ISPIN = 2`); otherwise a spin-polarized template is written. If that `INCAR` sets `LNONCOLLINEAR` or `LSORBIT` to `.TRUE.`, `MAGMOM` gets three values per atom, (0, 0, m) along `SAXIS`, and `ISPIN` is left unchanged.
 
 ---
 
