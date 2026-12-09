@@ -116,7 +116,7 @@ def read_POSCAR(filepath):
                     if name in _ELEMENT_SYMBOLS:
                         elements[idx] = name
                     else:
-                        print("The name of species must be a valid element symbol.")
+                        print("ERROR! The name of species must be a valid element symbol.")
         atom_counts = [int(x) for x in lines[5].split()]
         selective_dynamics = lines[6].lower().startswith('s')
         position_start = 8 if selective_dynamics else 7
@@ -462,10 +462,10 @@ Enter strain matrix (separate by space):"""
             elif len(values) == 9:
                 strain_matrix = values.reshape(3, 3)
             else:
-                print("Input must be 3 or 9 components!")
+                print("ERROR! Input must be 3 or 9 components!")
                 continue
         except ValueError:
-            print("Invalid input. Please enter numbers separated by spaces.")
+            print("ERROR! Invalid input. Please enter numbers separated by spaces.")
             continue
         # Make the strain matrix symmetric by averaging the non-symmetric elements
         strain_matrix = (strain_matrix + strain_matrix.T) / 2

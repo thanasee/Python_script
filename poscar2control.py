@@ -111,7 +111,7 @@ def read_POSCAR(filepath):
                     if name in _ELEMENT_SYMBOLS:
                         elements[idx] = name
                     else:
-                        print("The name of species must be a valid element symbol.")
+                        print("ERROR! The name of species must be a valid element symbol.")
         atom_counts = [int(x) for x in lines[5].split()]
         selective_dynamics = lines[6].lower().startswith('s')
         position_start = 8 if selective_dynamics else 7
@@ -246,12 +246,12 @@ def get_vacuum_index():
                 if vacuum in ("a", "b", "c"):
                     break
                 else:
-                    print("Input must be a, b, or c!")
+                    print("ERROR! Input must be a, b, or c!")
             return {"a": 0, "b": 1, "c": 2}[vacuum]
         elif dim.startswith('n'):
             return None
         else:
-            print("Input must be Y or N!")
+            print("ERROR! Input must be Y or N!")
 
 
 def unwrap(positions_direct):
@@ -442,10 +442,10 @@ def get_vacuum_thickness(lattice_matrix, species, positions_cartesian, positions
                         print(f"ERROR! Target thickness ({new_length:.6f} Å) must be "
                               f"larger than the atomic span ({z_range:.6f} Å). Try again.")
                 except ValueError:
-                    print("Invalid input. Please enter a number.")
+                    print("ERROR! Invalid input. Please enter a number.")
             break
 
-        print("Input must be Y or N!")
+        print("ERROR! Input must be Y or N!")
 
     scale_factor = new_length / c_proj
 
@@ -494,9 +494,9 @@ def get_ngrid(reciprocal_matrix, index):
                         ngrid.append(n)
                 return ngrid
             else:
-                print("Spacing must be positive.")
+                print("ERROR! Spacing must be positive.")
         except ValueError:
-            print("Invalid input. Please enter a number.")
+            print("ERROR! Invalid input. Please enter a number.")
 
 
 def get_supercell_matrix():
@@ -518,9 +518,9 @@ def get_supercell_matrix():
             if len(check_supercell) == 3 and all(val > 0 for val in check_supercell):
                 return supercell_matrix
             else:
-                print("Input must be 3 components and positive integers!")
+                print("ERROR! Input must be 3 components and positive integers!")
         except ValueError:
-            print("Invalid input. Please enter integer numbers separated by spaces.")
+            print("ERROR! Invalid input. Please enter integer numbers separated by spaces.")
 
 
 def get_phonon_flags():
@@ -557,15 +557,15 @@ def get_phonon_flags():
                         convergence = '.false.'
                         break
                     else:
-                        print("Input must be CPU or GPU!")
+                        print("ERROR! Input must be CPU or GPU!")
                 return f"""        convergence={convergence}
         four_phonon=.true.
         four_phonon_iteration={convergence}
 &end"""
             else:
-                print("Input must be 3 or 4!")
+                print("ERROR! Input must be 3 or 4!")
         except ValueError:
-            print("Invalid input. Please enter integer numbers.")
+            print("ERROR! Invalid input. Please enter integer numbers.")
 
 
 def write_CONTROL(filepath, lattice_matrix, species, positions_direct,

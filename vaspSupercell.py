@@ -117,7 +117,7 @@ def read_POSCAR(filepath):
                     if name in _ELEMENT_SYMBOLS:
                         elements[idx] = name
                     else:
-                        print("The name of species must be a valid element symbol.")
+                        print("ERROR! The name of species must be a valid element symbol.")
         atom_counts = [int(x) for x in lines[5].split()]
         selective_dynamics = lines[6].lower().startswith('s')
         position_start = 8 if selective_dynamics else 7
@@ -465,14 +465,14 @@ Enter expansion matrix (separate by space):"""
             try:
                 values = np.array(list(map(int, input().split())))
             except ValueError:
-                print("Invalid input. Please enter integer numbers separated by spaces.")
+                print("ERROR! Invalid input. Please enter integer numbers separated by spaces.")
                 continue
             if len(values) == 3:
                 expansion_matrix = np.diag(values)
             elif len(values) == 9:
                 expansion_matrix = values.reshape(3, 3)
             else:
-                print("Input must be 3 or 9 components!")
+                print("ERROR! Input must be 3 or 9 components!")
                 continue
 
         det = np.linalg.det(expansion_matrix)
@@ -480,9 +480,9 @@ Enter expansion matrix (separate by space):"""
         if det > 1e-10 and abs(det - replicas) < 1e-6 and replicas > 0:
             break
         elif det <= 1e-10:
-            print("Invalid expansion matrix: determinant must be a positive integer.")
+            print("ERROR! Invalid expansion matrix: determinant must be a positive integer.")
         else:
-            print("""Invalid expansion matrix: determinant is not an integer.
+            print("""ERROR! Invalid expansion matrix: determinant is not an integer.
 Please enter integer components that yield a positive integer determinant.""")
         expansion_matrix = None
 

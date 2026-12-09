@@ -68,7 +68,7 @@ def ask_property():
             unit = meta["unit"]
             title = f"{data_type} ({unit})" if unit else data_type
             return {**meta, "title": title}
-        print("Choose again!")
+        print("ERROR! Choose again!")
 
 
 def ask_material_label(index):
@@ -116,9 +116,9 @@ def ask_positive_float(prompt):
             value = float(input(prompt))
             if value > 0:
                 return value
-            print("Must be a positive number.")
+            print("ERROR! Must be a positive number.")
         except ValueError:
-            print("Invalid input. Enter a valid number.")
+            print("ERROR! Invalid input. Enter a valid number.")
 
 
 def ask_step(ymax):
@@ -147,9 +147,9 @@ def ask_step(ymax):
             step = float(input("Enter your step size: "))
             if 0 < step < ymax:
                 return step
-            print(f"Step must be positive and less than {ymax}.")
+            print(f"ERROR! Step must be positive and less than {ymax}.")
         except ValueError:
-            print("Invalid input. Enter a valid number.")
+            print("ERROR! Invalid input. Enter a valid number.")
 
 
 def load_data(filepath):

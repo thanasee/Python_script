@@ -135,7 +135,7 @@ def read_POSCAR(filepath):
                     if name in _ELEMENT_SYMBOLS:
                         elements[idx] = name
                     else:
-                        print("The name of species must be a valid element symbol.")
+                        print("ERROR! The name of species must be a valid element symbol.")
         atom_counts = [int(x) for x in lines[5].split()]
         selective_dynamics = lines[6].lower().startswith('s')
         position_start = 8 if selective_dynamics else 7
@@ -472,7 +472,7 @@ Input element-symbol and/or atom-indexes to choose ({1:>3} to {total_atoms:>3})
         for select in input_select:
             if 'all' in select:
                 if not allow_all:
-                    print("Cannot use 'all' in this session. TRY AGAIN!")
+                    print("ERROR! Cannot use 'all' in this session. TRY AGAIN!")
                     valid = False
                     break
                 selected_atoms.extend(range(total_atoms))
@@ -488,16 +488,16 @@ Input element-symbol and/or atom-indexes to choose ({1:>3} to {total_atoms:>3})
                     else:
                         selected_atoms.append(int(select) - 1)
                 except ValueError:
-                    print(f"  '{select}' is not a valid index or range. TRY AGAIN!")
+                    print(f"  ERROR! '{select}' is not a valid index or range. TRY AGAIN!")
                     valid = False
                     break
             else:
                 if select not in species:
-                    print(f"  '{select}' is not a species in this structure. TRY AGAIN!")
+                    print(f"  ERROR! '{select}' is not a species in this structure. TRY AGAIN!")
                     valid = False
                     break
                 if select not in _ELEMENT_SYMBOLS:
-                    print(f"  '{select}' is not a valid element name. TRY AGAIN!")
+                    print(f"  ERROR! '{select}' is not a valid element name. TRY AGAIN!")
                     valid = False
                     break
                 selected_atoms.extend([i for i, label in enumerate(species) if label == select])
@@ -507,9 +507,9 @@ Input element-symbol and/or atom-indexes to choose ({1:>3} to {total_atoms:>3})
 
         selected_atoms = list(dict.fromkeys(selected_atoms))
         if len(selected_atoms) == 0:
-            print("No atoms selected! TRY AGAIN!")
+            print("ERROR! No atoms selected! TRY AGAIN!")
         elif not all(0 <= idx < total_atoms for idx in selected_atoms):
-            print("Wrong input atom-indexes! TRY AGAIN!")
+            print("ERROR! Wrong input atom-indexes! TRY AGAIN!")
         else:
             break
 
@@ -567,7 +567,7 @@ def input_direct(lattice_matrix):
                 coords[i] = float(input(f"Enter position in {direction} direction (direct): "))
                 break
             except ValueError:
-                print("Wrong input! Try again")
+                print("ERROR! Wrong input! Try again")
 
     return direct_to_cartesian(lattice_matrix, coords)
 
@@ -646,9 +646,9 @@ def place_onsite(lattice_matrix_substrate, total_atoms_substrate, total_atoms_ad
             number_adsorbent = int(input("Enter number of adsorbent: "))
             if number_adsorbent > 0:
                 break
-            print("Number of adsorbent must be positive integer")
+            print("ERROR! Number of adsorbent must be positive integer")
         except ValueError:
-            print("Invalid input! Please enter a number.")
+            print("ERROR! Invalid input! Please enter a number.")
 
     # Input vertical distance
     while True:
@@ -656,7 +656,7 @@ def place_onsite(lattice_matrix_substrate, total_atoms_substrate, total_atoms_ad
         if delta.lstrip('-').replace('.', '', 1).isdigit():
             delta = float(delta)
             break
-        print("Distance must be number")
+        print("ERROR! Distance must be number")
     auto_delta = (delta < 0.)
 
     new_positions_adsorbent = []
@@ -687,9 +687,9 @@ Method of reference height of substrate
                         select_substrate = int(input(f"Select atom in substrate ({1:>3} to {total_atoms_substrate:>3}): "))
                         if 0 <= select_substrate - 1 < total_atoms_substrate:
                             break
-                        print("WRONG No. of atom in substrate!")
+                        print("ERROR! WRONG No. of atom in substrate!")
                     except ValueError:
-                        print("Invalid input! Please enter a number.")
+                        print("ERROR! Invalid input! Please enter a number.")
                 z_substrate = positions_substrate[select_substrate - 1, 2]
                 break
             elif option_height == '3':
@@ -743,9 +743,9 @@ Choices of selecting the drop point of adsorbent
                                 if 0 <= select_adsorbent - 1 < total_atoms_adsorbent:
                                     select_adsorbent -= 1
                                     break
-                                print('WRONG No. of atom in adsorbent!')
+                                print('ERROR! WRONG No. of atom in adsorbent!')
                             except ValueError:
-                                print("Invalid input! Please enter a number.")
+                                print("ERROR! Invalid input! Please enter a number.")
                     reference_adsorbent[:2] = positions_adsorbent[select_adsorbent][:2]
                     break
                 else:
@@ -829,9 +829,9 @@ def place_around(lattice_matrix_substrate, total_atoms_substrate, positions_subs
             number_targets = int(input("Enter number of target atoms: "))
             if number_targets > 0:
                 break
-            print("Number of target atoms must be positive integer")
+            print("ERROR! Number of target atoms must be positive integer")
         except ValueError:
-            print("Invalid input! Please enter a number.")
+            print("ERROR! Invalid input! Please enter a number.")
 
     # Input radial distance (shared by all targets; negative = auto from vdW radii)
     while True:
@@ -839,7 +839,7 @@ def place_around(lattice_matrix_substrate, total_atoms_substrate, positions_subs
         if delta.lstrip('-').replace('.', '', 1).isdigit():
             delta = float(delta)
             break
-        print("Distance must be number")
+        print("ERROR! Distance must be number")
     auto_delta = (delta < 0.)
 
     z_mean = np.mean(positions_substrate[:, 2])
@@ -858,9 +858,9 @@ def place_around(lattice_matrix_substrate, total_atoms_substrate, positions_subs
                 target_atom = int(input(f"Select target atom in substrate ({1:>3} to {total_atoms_substrate:>3}): ")) - 1
                 if 0 <= target_atom < total_atoms_substrate:
                     break
-                print("WRONG No. of atom in substrate!")
+                print("ERROR! WRONG No. of atom in substrate!")
             except ValueError:
-                print("Invalid input! Please enter a number.")
+                print("ERROR! Invalid input! Please enter a number.")
         target_center = positions_substrate[target_atom, :]
 
         # Input number of adsorbents around this target
@@ -869,9 +869,9 @@ def place_around(lattice_matrix_substrate, total_atoms_substrate, positions_subs
                 number_adsorbent = int(input(f"Enter number of adsorbents around target {t+1:>2}: "))
                 if number_adsorbent > 0:
                     break
-                print("Number of adsorbents must be positive integer")
+                print("ERROR! Number of adsorbents must be positive integer")
             except ValueError:
-                print("Invalid input! Please enter a number.")
+                print("ERROR! Invalid input! Please enter a number.")
         angle_step = 2 * np.pi / number_adsorbent
         total_adsorbent += number_adsorbent
 
@@ -1011,11 +1011,11 @@ Input the direction index to fix (1 to 3):
                     start, end = map(int, coordinate.split('-'))
                     fix_coordinates.extend(range(start - 1, end))
                 except ValueError:
-                    print("Invalid range format! Try again.")
+                    print("ERROR! Invalid range format! Try again.")
             elif coordinate.isnumeric():
                 fix_coordinates.append(int(coordinate) - 1)
             else:
-                print("Invalid direction format! Try again.")
+                print("ERROR! Invalid direction format! Try again.")
 
         if fix_coordinates and all(0 <= idx < 3 for idx in fix_coordinates):
             return fix_coordinates

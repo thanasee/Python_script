@@ -112,7 +112,7 @@ def read_POSCAR(filepath):
                     if name in _ELEMENT_SYMBOLS:
                         elements[idx] = name
                     else:
-                        print("The name of species must be a valid element symbol.")
+                        print("ERROR! The name of species must be a valid element symbol.")
         atom_counts = [int(x) for x in lines[5].split()]
         selective_dynamics = lines[6].lower().startswith('s')
         position_start = 8 if selective_dynamics else 7
@@ -514,7 +514,7 @@ Input element-symbol and/or atom-indexes to choose ({1:>3} to {total_atoms:>3})
         for select in input_select:
             if 'all' in select:
                 if not allow_all:
-                    print("Cannot use 'all' in this session. TRY AGAIN!")
+                    print("ERROR! Cannot use 'all' in this session. TRY AGAIN!")
                     valid = False
                     break
                 selected_atoms.extend(range(total_atoms))
@@ -530,16 +530,16 @@ Input element-symbol and/or atom-indexes to choose ({1:>3} to {total_atoms:>3})
                     else:
                         selected_atoms.append(int(select) - 1)
                 except ValueError:
-                    print(f"  '{select}' is not a valid index or range. TRY AGAIN!")
+                    print(f"  ERROR! '{select}' is not a valid index or range. TRY AGAIN!")
                     valid = False
                     break
             else:
                 if select not in species:
-                    print(f"  '{select}' is not a species in this structure. TRY AGAIN!")
+                    print(f"  ERROR! '{select}' is not a species in this structure. TRY AGAIN!")
                     valid = False
                     break
                 if select not in _ELEMENT_SYMBOLS:
-                    print(f"  '{select}' is not a valid element name. TRY AGAIN!")
+                    print(f"  ERROR! '{select}' is not a valid element name. TRY AGAIN!")
                     valid = False
                     break
                 selected_atoms.extend([i for i, label in enumerate(species) if label == select])
@@ -549,9 +549,9 @@ Input element-symbol and/or atom-indexes to choose ({1:>3} to {total_atoms:>3})
 
         selected_atoms = list(dict.fromkeys(selected_atoms))
         if len(selected_atoms) == 0:
-            print("No atoms selected! TRY AGAIN!")
+            print("ERROR! No atoms selected! TRY AGAIN!")
         elif not all(0 <= idx < total_atoms for idx in selected_atoms):
-            print("Wrong input atom-indexes! TRY AGAIN!")
+            print("ERROR! Wrong input atom-indexes! TRY AGAIN!")
         else:
             break
 
@@ -580,12 +580,12 @@ def one_to_all(total_atoms, positions_cartesian, labels, image_offsets):
                 index_select = select[0] - 1
                 if 0 <= index_select < total_atoms:
                     break
-                print('WRONG No. of the selected atom')
+                print('ERROR! WRONG No. of the selected atom')
                 continue
-            print("  Invalid input! Range of input must be 1.")
+            print("  ERROR! Invalid input! Range of input must be 1.")
             continue
         except ValueError:
-            print("  Invalid input! Please enter a number.")
+            print("  ERROR! Invalid input! Please enter a number.")
             continue
 
     mask = np.arange(total_atoms) != index_select
@@ -634,7 +634,7 @@ def atom_pairs(total_atoms, positions_cartesian, labels, image_offsets):
                 number_pair = input_pair[0]
                 if number_pair > 0:
                     break
-                print("Number of pair atoms must be a positive integer.")
+                print("ERROR! Number of pair atoms must be a positive integer.")
                 continue
             print("ERROR! Range of number of pair atoms must be 1.")
             continue
@@ -654,12 +654,12 @@ def atom_pairs(total_atoms, positions_cartesian, labels, image_offsets):
                     idx1 = s1[0] - 1
                     if 0 <= idx1 < total_atoms:
                         break
-                    print('WRONG No. of the 1st selected atom')
+                    print('ERROR! WRONG No. of the 1st selected atom')
                     continue
-                print("  Invalid input! Range of input must be 1.")
+                print("  ERROR! Invalid input! Range of input must be 1.")
                 continue
             except ValueError:
-                print("  Invalid input! Please enter a number.")
+                print("  ERROR! Invalid input! Please enter a number.")
                 continue
 
         while True:
@@ -669,12 +669,12 @@ def atom_pairs(total_atoms, positions_cartesian, labels, image_offsets):
                     idx2 = s2[0] - 1
                     if 0 <= idx2 < total_atoms:
                         break
-                    print('WRONG No. of the 2nd selected atom')
+                    print('ERROR! WRONG No. of the 2nd selected atom')
                     continue
-                print("  Invalid input! Range of input must be 1.")
+                print("  ERROR! Invalid input! Range of input must be 1.")
                 continue
             except ValueError:
-                print("  Invalid input! Please enter a number.")
+                print("  ERROR! Invalid input! Please enter a number.")
                 continue
 
         min_distance = min_image_distance(positions_cartesian[idx1], positions_cartesian[idx2], image_offsets)
@@ -754,7 +754,7 @@ def atom_molecule(lattice_matrix, total_atoms, positions_cartesian, species, lab
                 number_pair = input_pair[0]
                 if number_pair > 0:
                     break
-                print("Number of pair atom-molecule must be a positive integer.")
+                print("ERROR! Number of pair atom-molecule must be a positive integer.")
                 continue
             print("ERROR! Range of number of pair atom-molecule must be 1.")
             continue
@@ -774,12 +774,12 @@ def atom_molecule(lattice_matrix, total_atoms, positions_cartesian, species, lab
                     index_select = select[0] - 1
                     if 0 <= index_select < total_atoms:
                         break
-                    print('WRONG No. of the selected atom')
+                    print('ERROR! WRONG No. of the selected atom')
                     continue
-                print("  Invalid input! Range of input must be 1.")
+                print("  ERROR! Invalid input! Range of input must be 1.")
                 continue
             except ValueError:
-                print("  Invalid input! Please enter a number.")
+                print("  ERROR! Invalid input! Please enter a number.")
                 continue
 
         targets = select_index(total_atoms, species, f"\nInput element-symbol and/or atom-indexes to choose ({1:>3} to {total_atoms:>3})\n"
@@ -862,12 +862,12 @@ def z_distance(lattice_matrix, total_atoms, positions, species):
                         if index_select in top_candidates:
                             highest_substrate = positions[index_select]
                             break
-                        print('WRONG! No. of atom in substrate')
+                        print('ERROR! WRONG! No. of atom in substrate')
                         continue
-                    print("  Invalid input! Range of input must be 1.")
+                    print("  ERROR! Invalid input! Range of input must be 1.")
                     continue
                 except ValueError:
-                    print("  Invalid input! Please enter a number.")
+                    print("  ERROR! Invalid input! Please enter a number.")
                     continue
 
     # Adsorbent: find the atom with the minimum z-coordinate
@@ -888,12 +888,12 @@ def z_distance(lattice_matrix, total_atoms, positions, species):
                         if index_select in bot_candidates:
                             lowest_adsorbent = positions[index_select]
                             break
-                        print('WRONG! No. of atom in adsorbent')
+                        print('ERROR! WRONG! No. of atom in adsorbent')
                         continue
-                    print("  Invalid input! Range of input must be 1.")
+                    print("  ERROR! Invalid input! Range of input must be 1.")
                     continue
                 except ValueError:
-                    print("  Invalid input! Please enter a number.")
+                    print("  ERROR! Invalid input! Please enter a number.")
                     continue
 
     distance = np.abs(lowest_adsorbent[2] - highest_substrate[2])

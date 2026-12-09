@@ -296,7 +296,7 @@ def get_elastic_tensor(outcar_lines):
     if elastic_coef is not None:
         return elastic_coef, 'OUTCAR', elastic_label
 
-    print("The 'TOTAL ELASTIC MODULI (kBar)' section was not found in the OUTCAR file.\n"
+    print("WARNING! The 'TOTAL ELASTIC MODULI (kBar)' section was not found in the OUTCAR file.\n"
           "Read Elastic coefficient from another instead.")
 
     elastic_coef = read_elastic_from_file()

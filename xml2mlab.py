@@ -321,7 +321,7 @@ def prompt_skip_stride(xml_paths, step_counts):
             if raw.isdigit():
                 skip = int(raw)
                 break
-            print("  Enter a non-negative integer.")
+            print("  ERROR! Enter a non-negative integer.")
 
         while True:
             raw = input("Use every Nth step (stride)?        [default 1]: ").strip()
@@ -331,7 +331,7 @@ def prompt_skip_stride(xml_paths, step_counts):
             if raw.isdigit() and int(raw) >= 1:
                 stride = int(raw)
                 break
-            print("  Enter a positive integer.")
+            print("  ERROR! Enter a positive integer.")
 
         print("\n--- Summary ---")
         total = 0

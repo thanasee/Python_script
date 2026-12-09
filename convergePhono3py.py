@@ -178,11 +178,11 @@ def choose_temperature(temperature, filepath, last_temperature, current_temp):
                 try:
                     target_temp = float(input("Select target temperature (K): "))
                 except ValueError:
-                    print("Invalid input! Please enter a number.")
+                    print("ERROR! Invalid input! Please enter a number.")
                     continue
                 if target_temp in temperature:
                     break
-                print("Temperature is not in the list! Please choose one from the list.")
+                print("ERROR! Temperature is not in the list! Please choose one from the list.")
             return target_temp
     return current_temp
 
@@ -324,7 +324,7 @@ def read_POSCAR(filepath):
                     if name in _ELEMENT_SYMBOLS:
                         elements[idx] = name
                     else:
-                        print("The name of species must be a valid element symbol.")
+                        print("ERROR! The name of species must be a valid element symbol.")
         selective_dynamics = lines[6].lower().startswith('s')
         position_start = 8 if selective_dynamics else 7
     else:
@@ -576,7 +576,7 @@ def ask_dimensionality():
         choice = input("Select (1 or 2): ").strip()
         if choice in ('1', '2'):
             break
-        print("  Please enter 1 or 2.")
+        print("  ERROR! Please enter 1 or 2.")
 
     if choice == '1':
         return 1.0, None, None
@@ -616,7 +616,7 @@ def ask_dimensionality():
                       f"and at most the cell height ({c_proj:.4f} Å).")
             source = "manual"
             break
-        print("Input must be Y or N!")
+        print("ERROR! Input must be Y or N!")
 
     factor_2d = c_proj / thickness
 
