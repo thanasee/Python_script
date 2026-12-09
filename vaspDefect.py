@@ -698,7 +698,7 @@ Interstitial site definition:
 
 def apply_displacement(lattice_matrix, positions_cartesian, positions_direct,
                        species, selective_dynamics, flags):
-    """Displace selected atoms in XY while preserving their fractional c coordinate.
+    """Displace selected atoms in XY while keeping their Cartesian Z coordinate.
 
     Atoms eligible for displacement are detected by Cartesian Z > threshold,
     where threshold is the midpoint of the largest gap in sorted Cartesian Z values.
@@ -711,7 +711,8 @@ def apply_displacement(lattice_matrix, positions_cartesian, positions_direct,
          1 atom = ontop, 2+ atoms = center point
       2) Manual fractional coordinate input (only a, b components are used)
 
-    Each displaced atom retains its original fractional c component.
+    Each displaced atom keeps its Cartesian Z (the same as keeping fractional c
+    only when a and b lie in the xy-plane).
 
     Parameters
     ----------
