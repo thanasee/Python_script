@@ -586,7 +586,7 @@ def ask_dimensionality():
     if not os.path.exists(poscar_path):
         poscar_path = input("POSCAR not found in current directory. Enter path to POSCAR: ").strip()
         if not os.path.exists(poscar_path):
-            print(f"ERROR! POSCAR file '{poscar_path}' does not exist. Using 3D (no renormalization).")
+            print(f"WARNING! POSCAR file '{poscar_path}' does not exist. Using 3D (no renormalization).")
             return 1.0, None, None
 
     poscar    = read_POSCAR(poscar_path)
