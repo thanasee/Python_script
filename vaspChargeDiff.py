@@ -369,7 +369,7 @@ def task_charge_difference(chgcar_AB, chgcar_A, chgcar_B):
 
     for label, other in (("A", chgcar_A), ("B", chgcar_B)):
         if not np.allclose(chgcar_AB["lattice_matrix"], other["lattice_matrix"], atol=1e-4):
-            print(f"Warning: lattice vectors of CHGCAR_{label} differ from "
+            print(f"WARNING! lattice vectors of CHGCAR_{label} differ from "
                   f"CHGCAR_AB; the difference may not be physically "
                   f"meaningful. Continuing anyway.")
 
