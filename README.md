@@ -559,7 +559,7 @@ Default moments are magnetic (above 0.6) for the 3d, 4d and 5d transition metals
 - Standalone scripts with a `main()` entry point and NumPy-style docstrings
 - Interactive prompts ask again on invalid input, with `readline` line editing
 - POSCAR input: VASP4/5/6, any scaling factor, Selective Dynamics, non-orthogonal cells; VASP4 element names come from `POTCAR` (asked for if missing)
-- Output POSCARs carry atom labels (e.g. `Mo001`, `S002`); `.dat` files have column headers for xmgrace
+- Output POSCARs carry atom labels (e.g. `Mo001`, `S002`); `.dat` files have column headers for xmgrace (except the VTST-style `analyzeNEB.py` files)
 - Messages: `ERROR!` stops the script (exit 1) or, at a prompt, asks again; `WARNING!` reports a problem and continues; `REMIND!` notes a default or assumption
 - vdW radii (2D thickness, interlayer and adsorption distances): S. Alvarez, *Dalton Trans.* **42**, 8617 (2013); 2.00 Å beyond Rn, with a `REMIND!`
 - Molecules, adsorbates, slabs and layers split across the cell boundary are rebuilt in one piece: along each axis, the largest gap between atoms is taken as empty space. Distances between atoms use the minimum-image convention.
