@@ -125,7 +125,7 @@ def read_piezo_stress(outcar_file):
             input_ionic = input("Enter choice: ")
             if input_ionic in ('1', '2'):
                 break
-            print("Warning! Wrong input")
+            print("WARNING! Wrong input")
 
         if input_ionic == '1':
             piezo_label = 'relaxed-ion'
@@ -136,7 +136,7 @@ def read_piezo_stress(outcar_file):
             print("Piezoelectric stress tensor = electronic only (clamped-ion).")
     else:
         piezo_label = 'clamped-ion'
-        print("Warning! The 'PIEZOELECTRIC TENSOR IONIC CONTR' section was not found.\n"
+        print("WARNING! The 'PIEZOELECTRIC TENSOR IONIC CONTR' section was not found.\n"
               "Piezoelectric stress tensor = electronic only (clamped-ion).")
 
     # Reorder from VASP convention (xx,yy,zz,xy,yz,xz) to Voigt notation (11,22,33,44,55,66)
@@ -261,14 +261,14 @@ C16 C26 C36 C46 C56 C66""")
         try:
             elastic_flat = np.array(input().split(), dtype=float)
         except ValueError:
-            print("Warning! Input must be numbers.")
+            print("WARNING! Input must be numbers.")
             continue
         if len(elastic_flat) == 9:
             return elastic_flat.reshape(3, 3)
         elif len(elastic_flat) == 36:
             return elastic_flat.reshape(6, 6)
         else:
-            print("Warning! Input must be 9 or 36 components.")
+            print("WARNING! Input must be 9 or 36 components.")
 
 
 def get_elastic_tensor(outcar_lines):
@@ -747,9 +747,9 @@ def main():
     elastic_coef, elastic_source, elastic_label     = get_elastic_tensor(outcar_lines)
 
     if elastic_label == 'unknown':
-        print(f"Warning! Check that the elastic tensor from {elastic_source} is {piezo_label}, the same as e.")
+        print(f"WARNING! Check that the elastic tensor from {elastic_source} is {piezo_label}, the same as e.")
     elif elastic_label != piezo_label:
-        print(f"Warning! e is {piezo_label} but the elastic tensor is {elastic_label}; d mixes both.")
+        print(f"WARNING! e is {piezo_label} but the elastic tensor is {elastic_label}; d mixes both.")
     strain_label = f"e: {piezo_label}, C: {elastic_label} ({elastic_source})"
 
     print("""Choices of type of material
@@ -765,7 +765,7 @@ def main():
             run_3d(piezostress_coef, elastic_coef, elastic_source, piezo_label, strain_label)
             break
         else:
-            print("Warning! Wrong input")
+            print("WARNING! Wrong input")
 
 
 if __name__ == '__main__':
