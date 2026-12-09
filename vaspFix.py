@@ -414,50 +414,44 @@ def write_POSCAR(filepath, lattice_matrix, elements, atom_counts, positions_cart
             o.write(f"   {labels[i]:>6s}\n")
 
 
-def compute_image_offsets(lattice_matrix):
-    """Pre-compute all 27 periodic image translation vectors.
+def minimum_image_distances(diff_cartesian, lattice_matrix):
+    """Return the exact minimum-image length of each displacement vector.
 
-    Generates vectors k*a + l*b + m*c for k, l, m in {-1, 0, 1},
-    covering the origin cell and all 26 neighbouring cells.
-    Used to find the minimum-image distance under periodic boundary conditions.
-
-    Parameters
-    ----------
-    lattice_matrix : (3, 3) ndarray, Cartesian lattice vectors (Angstrom)
-
-    Returns
-    -------
-    image_offsets : (27, 3) ndarray, translation vectors in Cartesian coordinates
-    """
-
-    klm = np.array([[k, l, m] for k in range(-1, 2)
-                               for l in range(-1, 2)
-                               for m in range(-1, 2)])
-
-    return klm @ lattice_matrix
-
-
-def min_image_distance(position_i, position_j, image_offsets):
-    """Compute the minimum-image distance between two atomic positions.
-
-    Adds all 27 image offsets to the displacement vector and returns
-    the shortest distance, accounting for periodic boundary conditions.
+    Each vector is first wrapped to fractional components in [-0.5, 0.5).
+    For a strongly skewed cell the nearest image can still lie more than one
+    cell away, so all images within the range that can possibly be shorter
+    are checked: an image k gives a shorter vector only if
+    |f_i + k_i| <= |d| |b_i| for every axis, where b_i are the reciprocal
+    vectors (without 2 pi), so |k_i| <= ceil(|d|max |b_i| + 0.5). For normal
+    cells this is the usual 27-image search.
 
     Parameters
     ----------
-    position_i    : (3,) ndarray, Cartesian position of atom i (Angstrom)
-    position_j    : (3,) ndarray, Cartesian position of atom j (Angstrom)
-    image_offsets : (27, 3) ndarray, periodic image translation vectors
+    diff_cartesian : np.ndarray, shape (M, 3) — displacement vectors in Å
+    lattice_matrix : np.ndarray, shape (3, 3) — row vectors of the lattice in Å
 
     Returns
     -------
-    float : minimum-image distance in Angstrom
+    np.ndarray, shape (M,) — minimum-image distances in Å
     """
 
-    diff = position_j - position_i                   # (3,)
-    diff_offset = diff[np.newaxis, :] + image_offsets # (27, 3)
+    inverse = np.linalg.inv(lattice_matrix)
+    diff_direct = diff_cartesian @ inverse
+    diff_direct -= np.round(diff_direct)
+    diff_wrapped = diff_direct @ lattice_matrix
+    if len(diff_wrapped) == 0:
+        return np.zeros(0)
 
-    return np.linalg.norm(diff_offset, axis=1).min()
+    radius = np.max(np.linalg.norm(diff_wrapped, axis=1))
+    reciprocal_lengths = np.linalg.norm(inverse, axis=0)   # |b_i|, columns of L^-1
+    n_max = np.ceil(radius * reciprocal_lengths + 0.5).astype(int)
+    klm = np.array([[k, l, m] for k in range(-n_max[0], n_max[0] + 1)
+                              for l in range(-n_max[1], n_max[1] + 1)
+                              for m in range(-n_max[2], n_max[2] + 1)])
+    image_offsets = klm @ lattice_matrix
+
+    images = diff_wrapped[:, np.newaxis, :] + image_offsets[np.newaxis, :, :]
+    return np.linalg.norm(images, axis=2).min(axis=1)
 
 
 def refix(total_atoms, selective_dynamics, flags):
@@ -619,9 +613,9 @@ def select_radius(lattice_matrix, total_atoms, positions_cartesian, species):
 
     The reference point is the centroid of a user-specified set of atoms,
     unwrapped across periodic boundaries with unwrap() before averaging, so
-    any group smaller than the cell stays intact. Distances are
-    minimised over all 27 periodic image cells to correctly handle atoms
-    near cell boundaries.
+    any group smaller than the cell stays intact. Distances use the exact
+    minimum-image convention (minimum_image_distances()), so atoms near cell
+    boundaries are handled in any cell, including strongly skewed ones.
 
     Parameters
     ----------
@@ -655,13 +649,8 @@ Input element-symbol and/or atom-indexes to choose ({1:>3} to {total_atoms:>3})
             break
         print("ERROR! Input cutoff radius must be a positive number.")
 
-    selected_atoms = []
-    image_offsets = compute_image_offsets(lattice_matrix)
-    for index, position in enumerate(positions_cartesian):
-        min_distance = min_image_distance(positions_cartesian[index], reference_point, image_offsets)
-
-        if min_distance > input_radius:
-            selected_atoms.append(index)
+    min_distances = minimum_image_distances(positions_cartesian - reference_point, lattice_matrix)
+    selected_atoms = [index for index, distance in enumerate(min_distances) if distance > input_radius]
 
     return selected_atoms
 
@@ -713,8 +702,10 @@ def select_direction(is_direct=True):
     The prompt labels follow the input POSCAR: lattice directions (a, b, c)
     for Direct input, Cartesian directions (x, y, z) for Cartesian input.
     Either way, index 1/2/3 sets the 1st/2nd/3rd Selective Dynamics flag.
-    Accepts free-format input: single indexes (e.g. '1'), ranges (e.g. '1-3'),
-    and the keyword 'all'. Repeats the prompt on empty or out-of-range input.
+    Accepts free-format input: single indexes (e.g. '1'), ranges (e.g. '1-3'
+    or '3-1'), and the keyword 'all'. Any invalid token rejects the whole
+    line and the prompt is repeated, so a partly valid line (e.g. '1 x') is
+    never accepted as just '1'. Duplicates are removed.
 
     Parameters
     ----------
@@ -740,27 +731,33 @@ Input the Cartesian direction index to fix (1 to 3):
 (Free-format input, e.g., 1 3 1-3 all)""")
     while True:
         fix_coordinates = []
-        input_coordinates = input().split()
+        valid = True
 
-        for coordinate in input_coordinates:
-            if 'all' in coordinate.lower():
-                fix_coordinates = [0, 1, 2]
-                break
+        for coordinate in input().split():
+            if coordinate.lower() == 'all':
+                fix_coordinates.extend([0, 1, 2])
             elif '-' in coordinate:
                 try:
                     start, end = map(int, coordinate.split('-'))
-                    fix_coordinates.extend(range(start - 1, end))
                 except ValueError:
-                    print("ERROR! Invalid range format! Try again.")
-            elif coordinate.isnumeric():
+                    print(f"ERROR! '{coordinate}' is not a valid range. Try again.")
+                    valid = False
+                    break
+                low, high = min(start, end), max(start, end)
+                fix_coordinates.extend(range(low - 1, high))
+            elif coordinate.isdecimal():
                 fix_coordinates.append(int(coordinate) - 1)
             else:
-                print("ERROR! Invalid direction format! Try again.")
+                print(f"ERROR! '{coordinate}' is not a direction index. Try again.")
+                valid = False
+                break
 
+        if not valid:
+            continue
+        fix_coordinates = list(dict.fromkeys(fix_coordinates))
         if fix_coordinates and all(0 <= idx < 3 for idx in fix_coordinates):
             return fix_coordinates
-        else:
-            print("ERROR! Directions must be between 1 and 3. Try again.")
+        print("ERROR! Directions must be between 1 and 3. Try again.")
 
 
 def fix_mode(lattice_matrix, total_atoms, positions_cartesian, species, flags, labels, order, is_direct=True):
