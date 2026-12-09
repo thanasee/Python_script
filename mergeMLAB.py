@@ -564,7 +564,7 @@ def main():
     version = parsed_files[0]['version']
     for parsed in parsed_files[1:]:
         if parsed['version'] != version:
-            print("Warning! Input versions are different. The first file version will be used.")
+            print("WARNING! Input versions are different. The first file version will be used.")
             break
 
     all_types = []
@@ -583,12 +583,12 @@ def main():
                 if element not in ref_energy_map:
                     ref_energy_map[element] = parsed['ref_energy_map'][element]
                 elif ref_energy_map[element] != parsed['ref_energy_map'][element]:
-                    print(f"Warning! Reference energy mismatch for '{element}'. First-file value will be used.")
+                    print(f"WARNING! Reference energy mismatch for '{element}'. First-file value will be used.")
             if element in parsed['mass_map']:
                 if element not in mass_map:
                     mass_map[element] = parsed['mass_map'][element]
                 elif mass_map[element] != parsed['mass_map'][element]:
-                    print(f"Warning! Atomic mass mismatch for '{element}'. First-file value will be used.")
+                    print(f"WARNING! Atomic mass mismatch for '{element}'. First-file value will be used.")
 
     for parsed in parsed_files:
         offset = len(configs)
@@ -598,7 +598,7 @@ def main():
 
     has_ctifor = [bool(config['ctifor'].strip()) for config in configs]
     if any(has_ctifor) and not all(has_ctifor):
-        print("Warning! CTIFOR is missing in some configurations. CTIFOR is omitted from all configurations.")
+        print("WARNING! CTIFOR is missing in some configurations. CTIFOR is omitted from all configurations.")
         for config in configs:
             config['ctifor'] = ''
 
@@ -616,7 +616,7 @@ def main():
             if species != element:
                 basis_valid = False
     if not basis_valid:
-        print("Warning! Basis sets do not match the merged configurations. Use ML_MODE = select.")
+        print("WARNING! Basis sets do not match the merged configurations. Use ML_MODE = select.")
 
     write_MLAB(output_file, version, global_types, ref_energy_map, mass_map, basis_map, configs)
     print(f"\nMerged {len(input_files)} files into {output_file}")
