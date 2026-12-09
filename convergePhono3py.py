@@ -107,8 +107,8 @@ def read_HDF5(filepath):
     Supported phono3py calculation modes and their corresponding keys:
         --br / --lbte                   : 'kappa'
         --lbte                          : 'kappa_RTA'
-        --br --tt njc23/ibdb19/smm19    : 'kappa_intra', 'kappa_inter'
-        --lbte --tt njc23/ibdb19/smm19  : 'kappa_inter', 'kappa_intra_exact', 'kappa_intra_RTA'
+        --br --tt njc23/ibdb19          : 'kappa_intra', 'kappa_inter'
+        --lbte --tt njc23/ibdb19        : 'kappa_inter', 'kappa_intra_exact', 'kappa_intra_RTA'
 
     With --lbte --tt, phono3py writes only the intra-band terms to 'kappa' and
     'kappa_RTA'. All datasets are written as stored, as phono3py does;
@@ -133,10 +133,10 @@ def read_HDF5(filepath):
                 # --br and --lbte
                 'kappa'            : load(f, 'kappa'),
                 'kappa_RTA'        : load(f, 'kappa_RTA'),
-                # --br --tt njc23/ibdb19/smm19: kappa = kappa_intra + kappa_inter
+                # --br --tt njc23/ibdb19: kappa = kappa_intra + kappa_inter
                 'kappa_intra'      : load(f, 'kappa_intra'),
                 'kappa_inter'      : load(f, 'kappa_inter'),
-                # --lbte --tt njc23/ibdb19/smm19: kappa = kappa_intra_exact only
+                # --lbte --tt njc23/ibdb19: kappa = kappa_intra_exact only
                 'kappa_intra_exact': load(f, 'kappa_intra_exact'),
                 'kappa_intra_RTA'  : load(f, 'kappa_intra_RTA')}
 
