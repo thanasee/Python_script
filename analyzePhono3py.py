@@ -87,6 +87,8 @@ TAU_TENSOR_HEADER = "#  T(K)           xx            yy            zz           
 TAU_TEMP_HEADER   = "#  T(K)          Tau(ps)"
 PP_HEADER         = "#   Frequency(THz)  PP(eV^2)"
 
+SPECTRAL_BINS = 200  # bins for derivative_* files (uniform in frequency, log-spaced in MFP)
+
 
 def outpath(kappa_input_file, tag):
     """Build an output .dat filename from the kappa HDF5 input filename.
@@ -147,12 +149,16 @@ def compute_kappa_variant(mode_kappa, weight, temperature, frequency, mean_freep
         Kappa summed into 3 acoustic branches + 1 optical-sum branch.
     cum_freq     : ndarray, shape (nT, nQpt*nBand, 6)
         Cumulative kappa sorted by ascending frequency.
-    deriv_freq   : ndarray, shape (nT, nQpt*nBand, 6)
-        Spectral kappa density d(kappa) / d(frequency).
+    deriv_freq   : ndarray, shape (nT, SPECTRAL_BINS, 6)
+        Spectral kappa density d(kappa) / d(frequency) in W/m-K/THz.
+    freq_grid    : ndarray, shape (SPECTRAL_BINS,)
+        Bin centres of deriv_freq (THz).
     cum_mfp      : ndarray, shape (nT, nQpt*nBand, 6)
         Cumulative kappa sorted by ascending mean free path.
-    deriv_mfp    : ndarray, shape (nT, nQpt*nBand, 6)
-        Spectral kappa density d(kappa) / d(MFP).
+    deriv_mfp    : ndarray, shape (nT, SPECTRAL_BINS, 6)
+        Spectral kappa density d(kappa) / d(MFP) in W/m-K/Å.
+    mfp_grid     : ndarray, shape (nT, SPECTRAL_BINS)
+        Bin centres of deriv_mfp (Å, geometric mean of the log-spaced edges).
     contrib_all  : ndarray, shape (nT, nBand, 6)
         Per-mode percentage contribution to kappa (all bands individually).
     contrib      : ndarray, shape (nT, 4, 6)
@@ -168,18 +174,40 @@ def compute_kappa_variant(mode_kappa, weight, temperature, frequency, mean_freep
         mk_weight.sum(axis=1)[:, 3:, :].sum(axis=1, keepdims=True)
     ), axis=1)
 
-    freq_order = np.argsort(frequency.flatten())
-    cum_freq = np.cumsum(
-        mk_weight.reshape(nT, -1, 6)[:, freq_order, :], axis=1)
-    deriv_freq = np.gradient(cum_freq, axis=1)
+    mk_flat   = mk_weight.reshape(nT, -1, 6)
+    freq_flat = frequency.flatten()
 
-    mfp_order = np.argsort(mean_freepath.reshape(nT, -1), axis=1)
+    freq_order = np.argsort(freq_flat)
+    cum_freq = np.cumsum(mk_flat[:, freq_order, :], axis=1)
+
+    # Spectral density: modal kappa binned on a uniform frequency grid, divided by the bin width
+    freq_edges = np.linspace(min(freq_flat.min(), 0.0), freq_flat.max(), SPECTRAL_BINS + 1)
+    freq_grid  = 0.5 * (freq_edges[1:] + freq_edges[:-1])
+    bins = np.clip(np.searchsorted(freq_edges, freq_flat, side='right') - 1, 0, SPECTRAL_BINS - 1)
+    deriv_freq = np.zeros((SPECTRAL_BINS, nT, 6))
+    np.add.at(deriv_freq, bins, mk_flat.transpose(1, 0, 2))
+    deriv_freq = deriv_freq.transpose(1, 0, 2) / np.diff(freq_edges)[np.newaxis, :, np.newaxis]
+
+    mfp_flat  = mean_freepath.reshape(nT, -1)
+    mfp_order = np.argsort(mfp_flat, axis=1)
     cum_mfp = np.cumsum(
-        np.take_along_axis(
-            mk_weight.reshape(nT, -1, 6),
-            mfp_order[:, :, np.newaxis], axis=1),
+        np.take_along_axis(mk_flat, mfp_order[:, :, np.newaxis], axis=1),
         axis=1)
-    deriv_mfp = np.gradient(cum_mfp, axis=1)
+
+    # Same on a log-spaced MFP grid per temperature; MFP = 0 modes (tau = 0) carry no kappa
+    deriv_mfp = np.zeros((nT, SPECTRAL_BINS, 6))
+    mfp_grid  = np.zeros((nT, SPECTRAL_BINS))
+    for t in range(nT):
+        positive = mfp_flat[t] > 0.0
+        if not positive.any():
+            continue
+        mfp_edges = np.geomspace(mfp_flat[t, positive].min(),
+                                 mfp_flat[t, positive].max() * (1.0 + 1e-12), SPECTRAL_BINS + 1)
+        mfp_grid[t] = np.sqrt(mfp_edges[1:] * mfp_edges[:-1])
+        bins = np.clip(np.searchsorted(mfp_edges, mfp_flat[t, positive], side='right') - 1,
+                       0, SPECTRAL_BINS - 1)
+        np.add.at(deriv_mfp[t], bins, mk_flat[t, positive])
+        deriv_mfp[t] /= np.diff(mfp_edges)[:, np.newaxis]
 
     safe_kappa = np.where(np.abs(kappa_ref) < 1e-12, np.nan, kappa_ref)
     contrib_all = np.nan_to_num(
@@ -190,7 +218,8 @@ def compute_kappa_variant(mode_kappa, weight, temperature, frequency, mean_freep
         contrib_all[:, 3:, :].sum(axis=1, keepdims=True)
     ), axis=1)
 
-    return mk_weight, branch, cum_freq, deriv_freq, cum_mfp, deriv_mfp, contrib_all, contrib
+    return (mk_weight, branch, cum_freq, deriv_freq, freq_grid, cum_mfp, deriv_mfp, mfp_grid,
+            contrib_all, contrib)
 
 
 def write_tensor_vs_temperature(filepath, kappa_arr, temperature):
@@ -247,8 +276,8 @@ def write_contribution_vs_temperature(filepath, contribute, temperature):
     ----------
     filepath       : str
         Output file path.
-    contribute     : ndarray, shape (nT, 4, 6)
-        Percentage contribution of each phonon mode to the total kappa tensor.
+    contribute     : ndarray, shape (nT, nBand, 6)
+        Percentage contribution of each phonon branch to the total kappa tensor.
     temperature    : ndarray, shape (nT,)
         Temperature values in K.
     """
@@ -312,7 +341,8 @@ def write_mode_vs_mfp(filepath, mean_freepath, mode_weight, temp_index):
         o.write("\n")
 
 
-def write_nomode_vs_frequency(filepath, sorted_frequency, data, temp_index):
+def write_nomode_vs_frequency(filepath, sorted_frequency, data, temp_index,
+                              title="# Thermal conductivity(W/m-K) vs Frequency", sci=False):
     """Write cumulative or derivative kappa vs frequency (sorted ascending) at one temperature.
 
     Both the cumulative kappa and its spectral derivative (d kappa / d freq)
@@ -322,22 +352,30 @@ def write_nomode_vs_frequency(filepath, sorted_frequency, data, temp_index):
     ----------
     filepath         : str
         Output file path.
-    sorted_frequency : ndarray, shape (nQpt * nBand,)
-        Flattened phonon frequencies sorted in ascending order (THz).
-    data             : ndarray, shape (nT, nQpt * nBand, 6)
-        Cumulative (or derivative) kappa tensor, sorted to match sorted_frequency.
+    sorted_frequency : ndarray, shape (N,)
+        Frequencies in ascending order (THz): all modes, or the bin centres for the derivative.
+    data             : ndarray, shape (nT, N, 6)
+        Cumulative (or derivative) kappa tensor, matching sorted_frequency.
     temp_index       : int
         Index into the temperature axis to extract.
+    title            : str
+        First header line (quantity and unit).
+    sci              : bool
+        Write values as %12.4e (spectral densities can be far below 0.001).
     """
     with open(filepath, 'w') as o:
-        o.write("# Thermal conductivity(W/m-K) vs Frequency\n")
+        o.write(title + "\n")
         o.write(FREQ_HEADER + "\n")
         for freq, k in zip(sorted_frequency, data[temp_index]):
-            o.write(f" {freq:>10.5f}  {k[0]:>10.3f}  {k[1]:>10.3f}  {k[2]:>10.3f}  {k[3]:>10.3f}  {k[4]:>10.3f}  {k[5]:>10.3f}\n")
+            if sci:
+                o.write(f" {freq:>10.5f}" + "".join(f"  {x:>12.4e}" for x in k) + "\n")
+            else:
+                o.write(f" {freq:>10.5f}  {k[0]:>10.3f}  {k[1]:>10.3f}  {k[2]:>10.3f}  {k[3]:>10.3f}  {k[4]:>10.3f}  {k[5]:>10.3f}\n")
         o.write("\n")
 
 
-def write_nomode_vs_mfp(filepath, sorted_mfp, data, temp_index):
+def write_nomode_vs_mfp(filepath, sorted_mfp, data, temp_index,
+                        title="# Thermal conductivity(W/m-K) vs Mean free path", sci=False):
     """Write cumulative kappa vs mean free path (sorted ascending) at one temperature.
 
     Both the cumulative kappa and its spectral derivative (d kappa / d MFP)
@@ -347,18 +385,26 @@ def write_nomode_vs_mfp(filepath, sorted_mfp, data, temp_index):
     ----------
     filepath    : str
         Output file path.
-    sorted_mfp  : ndarray, shape (nT, nQpt * nBand)
-        Flattened mean free paths sorted in ascending order per temperature (Angstrom).
-    data        : ndarray, shape (nT, nQpt * nBand, 6)
-        Cumulative (or derivative) kappa tensor, sorted to match sorted_mfp.
+    sorted_mfp  : ndarray, shape (nT, N)
+        Mean free paths in ascending order per temperature (Angstrom): all modes,
+        or the bin centres for the derivative.
+    data        : ndarray, shape (nT, N, 6)
+        Cumulative (or derivative) kappa tensor, matching sorted_mfp.
     temp_index  : int
         Index into the temperature axis to extract.
+    title       : str
+        First header line (quantity and unit).
+    sci         : bool
+        Write values as %12.4e (spectral densities can be far below 0.001).
     """
     with open(filepath, 'w') as o:
-        o.write("# Thermal conductivity(W/m-K) vs Mean free path\n")
+        o.write(title + "\n")
         o.write(MFP_HEADER + "\n")
         for mfp, k in zip(sorted_mfp[temp_index], data[temp_index]):
-            o.write(f" {mfp:>14.4f}  {k[0]:>10.3f}  {k[1]:>10.3f}  {k[2]:>10.3f}  {k[3]:>10.3f}  {k[4]:>10.3f}  {k[5]:>10.3f}\n")
+            if sci:
+                o.write(f" {mfp:>14.4f}" + "".join(f"  {x:>12.4e}" for x in k) + "\n")
+            else:
+                o.write(f" {mfp:>14.4f}  {k[0]:>10.3f}  {k[1]:>10.3f}  {k[2]:>10.3f}  {k[3]:>10.3f}  {k[4]:>10.3f}  {k[5]:>10.3f}\n")
         o.write("\n")
 
 
@@ -630,8 +676,8 @@ def write_ave_pp_vs_frequency(filepath, frequency, ave_pp):
 
 def write_variant_per_temperature(temp_dir, kappa_input_file, tag_freq, tag_mfp, tag_cum_freq,
                                   tag_deriv_freq, tag_cum_mfp, tag_deriv_mfp, frequency,
-                                  mean_freepath, mode_kappa, cum_freq, deriv_freq, cum_mfp,
-                                  deriv_mfp, sorted_frequency, sorted_mean_freepath, temp_index):
+                                  mean_freepath, mode_kappa, cum_freq, deriv_freq, freq_grid, cum_mfp,
+                                  deriv_mfp, mfp_grid, sorted_frequency, sorted_mean_freepath, temp_index):
     """Write all six per-temperature output files for one kappa variant.
 
     Produces: modal kappa vs frequency, modal kappa vs MFP,
@@ -664,12 +710,16 @@ def write_variant_per_temperature(temp_dir, kappa_input_file, tag_freq, tag_mfp,
         Weight-normalized modal kappa tensor.
     cum_freq              : ndarray, shape (nT, nQpt*nBand, 6)
         Cumulative kappa sorted by frequency.
-    deriv_freq            : ndarray, shape (nT, nQpt*nBand, 6)
-        Spectral kappa derivative vs frequency.
+    deriv_freq            : ndarray, shape (nT, SPECTRAL_BINS, 6)
+        Spectral kappa density vs frequency (W/m-K/THz).
+    freq_grid             : ndarray, shape (SPECTRAL_BINS,)
+        Bin centres of deriv_freq (THz).
     cum_mfp               : ndarray, shape (nT, nQpt*nBand, 6)
         Cumulative kappa sorted by mean free path.
-    deriv_mfp             : ndarray, shape (nT, nQpt*nBand, 6)
-        Spectral kappa derivative vs mean free path.
+    deriv_mfp             : ndarray, shape (nT, SPECTRAL_BINS, 6)
+        Spectral kappa density vs mean free path (W/m-K/Å).
+    mfp_grid              : ndarray, shape (nT, SPECTRAL_BINS)
+        Bin centres of deriv_mfp (Å).
     sorted_frequency      : ndarray, shape (nQpt*nBand,)
         All frequencies flattened and sorted ascending (THz).
     sorted_mean_freepath  : ndarray, shape (nT, nQpt*nBand)
@@ -692,7 +742,8 @@ def write_variant_per_temperature(temp_dir, kappa_input_file, tag_freq, tag_mfp,
 
     write_nomode_vs_frequency(
         os.path.join(temp_dir, outpath(kappa_input_file, tag_deriv_freq)),
-        sorted_frequency, deriv_freq, temp_index)
+        freq_grid, deriv_freq, temp_index,
+        "# Spectral thermal conductivity d(kappa)/d(frequency) (W/m-K/THz) vs Frequency", sci=True)
 
     write_nomode_vs_mfp(
         os.path.join(temp_dir, outpath(kappa_input_file, tag_cum_mfp)),
@@ -700,7 +751,8 @@ def write_variant_per_temperature(temp_dir, kappa_input_file, tag_freq, tag_mfp,
 
     write_nomode_vs_mfp(
         os.path.join(temp_dir, outpath(kappa_input_file, tag_deriv_mfp)),
-        sorted_mean_freepath, deriv_mfp, temp_index)
+        mfp_grid, deriv_mfp, temp_index,
+        "# Spectral thermal conductivity d(kappa)/d(MFP) (W/m-K/A) vs Mean free path", sci=True)
 
 
 def read_POSCAR(filepath):
@@ -1341,8 +1393,8 @@ def main():
                   "KappaVsT still writes kappa.")
 
         (mode_kappa_weight, kappa_branch,
-         cumulative_kappa_frequency, derivative_kappa_frequency,
-         cumulative_kappa_mfp, derivative_kappa_mfp,
+         cumulative_kappa_frequency, derivative_kappa_frequency, freq_grid,
+         cumulative_kappa_mfp, derivative_kappa_mfp, mfp_grid,
          contribute_kappa_all, _) = compute_kappa_variant(
             mode_kappa, weight, temperature, frequency, mean_freepath, kappa_base_ref)
 
@@ -1353,8 +1405,8 @@ def main():
         kappa_RTA_ref = (kappa_RTA if kappa_RTA is not None
                          else mode_kappa_RTA.sum(axis=(1, 2)) / weight.sum())
         (mode_kappa_RTA_weight, kappa_RTA_branch,
-         cumulative_kappa_RTA_frequency, derivative_kappa_RTA_frequency,
-         cumulative_kappa_RTA_mfp, derivative_kappa_RTA_mfp,
+         cumulative_kappa_RTA_frequency, derivative_kappa_RTA_frequency, freq_grid_RTA,
+         cumulative_kappa_RTA_mfp, derivative_kappa_RTA_mfp, mfp_grid_RTA,
          _, _) = compute_kappa_variant(
             mode_kappa_RTA, weight, temperature, frequency, mean_freepath, kappa_RTA_ref)
 
@@ -1380,9 +1432,11 @@ def main():
             kappa_tau_ref = kappa_intra
         else:
             kappa_tau_ref = kappa
+        # kappa_per_tau comes straight from the kappa file, so the 2D factor is
+        # removed from kappa_tau_ref first: tau_CRTA does not depend on thickness.
         with np.errstate(divide='ignore', invalid='ignore'):
             tau_CRTA = np.where(kappa_per_tau > 0.0,
-                                kappa_tau_ref / kappa_per_tau, 0.0)
+                                (kappa_tau_ref / renorm_factor) / kappa_per_tau, 0.0)
 
     # Average lifetime over all modes: sum_qj(w_q * tau_qj) / (sum_q(w_q) * nBand)
     tau_avg = (tau * weight[np.newaxis, :, np.newaxis]).sum(axis=(1, 2)) / (weight.sum() * tau.shape[2])
@@ -1492,8 +1546,8 @@ def main():
             write_variant_per_temperature(
                 temp_dir, kappa_input_file, 'KappaVsFrequency', 'KappaVsMfp', 'cumulative_KappaVsFrequency',
                 'derivative_KappaVsFrequency', 'cumulative_KappaVsMfp', 'derivative_KappaVsMfp',frequency,
-                mean_freepath, mode_kappa_weight, cumulative_kappa_frequency, derivative_kappa_frequency,
-                cumulative_kappa_mfp, derivative_kappa_mfp, sorted_frequency, sorted_mean_freepath, temp_index)
+                mean_freepath, mode_kappa_weight, cumulative_kappa_frequency, derivative_kappa_frequency, freq_grid,
+                cumulative_kappa_mfp, derivative_kappa_mfp, mfp_grid, sorted_frequency, sorted_mean_freepath, temp_index)
 
         # ── gamma and tau ────────────────────────────────────────────────────
         write_scattering_rate_vs_frequency(
@@ -1508,8 +1562,8 @@ def main():
             write_variant_per_temperature(
                 temp_dir, kappa_input_file, 'Kappa_RTAVsFrequency', 'Kappa_RTAVsMfp', 'cumulative_Kappa_RTAVsFrequency',
                 'derivative_Kappa_RTAVsFrequency', 'cumulative_Kappa_RTAVsMfp', 'derivative_Kappa_RTAVsMfp',frequency,
-                mean_freepath, mode_kappa_RTA_weight, cumulative_kappa_RTA_frequency, derivative_kappa_RTA_frequency,
-                cumulative_kappa_RTA_mfp, derivative_kappa_RTA_mfp, sorted_frequency, sorted_mean_freepath, temp_index)
+                mean_freepath, mode_kappa_RTA_weight, cumulative_kappa_RTA_frequency, derivative_kappa_RTA_frequency, freq_grid_RTA,
+                cumulative_kappa_RTA_mfp, derivative_kappa_RTA_mfp, mfp_grid_RTA, sorted_frequency, sorted_mean_freepath, temp_index)
 
         # ── Normal / Umklapp processes ───────────────────────────────────────
         if gamma_N is not None and gamma_U is not None:
