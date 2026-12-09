@@ -257,7 +257,7 @@ def check_elements(elements):
         while True:
             sort_elements = input("Enter the desired element order (separate by space): ").split()
             if len(sort_elements) == 0:
-                print("Warning! Empty input — using default unique element order.")
+                print("WARNING! Empty input — using default unique element order.")
                 return unique_elements.copy()
             if (len(sort_elements) == len(unique_elements) and
                     set(sort_elements) == set(unique_elements)):
@@ -556,7 +556,7 @@ def build_supercell(lattice_matrix, atom_counts, total_atoms, positions_cartesia
     grid_points = all_points[mask]
      
     if len(grid_points) != replicas:
-        print(f"WARNING: Expected {replicas} grid points but found {len(grid_points)}. "
+        print(f"WARNING! Expected {replicas} grid points but found {len(grid_points)}. "
 "Check your expansion matrix.")
     
     # Generate new atomic positions
@@ -608,8 +608,8 @@ def main():
     print("-" * 39)
     print("  Element  |  Unit cell  |  Supercell")
     print("-" * 39)
-    for element, orig, new in zip(mapping["elements"], unitcell["atom_counts"], mapping["atom_counts"]):
-        print(f"  {element:<9}|  {orig:<11}|  {new}")
+    for element, new in zip(mapping["elements"], mapping["atom_counts"]):
+        print(f"  {element:<9}|  {new // supercell['replicas']:<11}|  {new}")
     print("-" * 39)
     print(f"  Total    |  {unitcell['total_atoms']:<11}|  {supercell['total_atoms']}")
     print("-" * 39 + "\n")
