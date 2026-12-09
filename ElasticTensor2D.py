@@ -6,8 +6,8 @@ import readline
 import numpy as np
 
 
-def usage():
-    """Print usage information and exit."""
+def usage(code=0):
+    """Print usage information and exit with the given status."""
     print("""
 Usage: ElasticTensor2D.py <mode> [structure file]
 
@@ -24,7 +24,7 @@ Method:
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(code)
 
 
 ANGSTROM = 1e-10
@@ -575,7 +575,7 @@ def read_OUTCAR(filepath):
     outcar = {"energy": None, "stress": None, "converged": False}
 
     if not os.path.exists(filepath):
-        print(f"ERROR!\nFile: {filepath} does not exist.")
+        print(f"WARNING! {filepath} does not exist.")
         return outcar
 
     with open(filepath, 'r') as f:
@@ -793,7 +793,7 @@ def obtain_elastic_tensor(constants, crystal_system):
     missing = [key for key, value in constants.items() if value is None]
     if missing:
         for key in missing:
-            print(f"ERROR! {key} is not calculated.")
+            print(f"WARNING! {key} is not calculated.")
         return None
 
     C11 = constants['C11']
@@ -838,7 +838,7 @@ def obtain_elastic_tensor_stress(constants, crystal_system):
     missing = [key for key, value in constants.items() if value is None]
     if missing:
         for key in missing:
-            print(f"ERROR! {key} is not calculated.")
+            print(f"WARNING! {key} is not calculated.")
         return None
 
     raw_tensor = np.column_stack([constants['C11'], constants['C22'], constants['C66']])
@@ -1223,7 +1223,7 @@ def mode_post():
             elastic_tensor = obtain_elastic_tensor_stress(constants, crystal_system)
 
         if elastic_tensor is None:
-            print(f"ERROR! Elastic tensor could not be assembled for {method}-strain.")
+            print(f"WARNING! Elastic tensor could not be assembled for {method}-strain.")
             continue
 
         write_elastic_tensor(elastic_tensor, crystal_system, method, suffix)
@@ -1257,13 +1257,13 @@ def main():
     if mode == 'pre':
         if len(argv) < 3:
             print("ERROR! 'pre' mode requires a structure file as argument.")
-            usage()
+            usage(1)
         mode_pre(argv[2])
     elif mode == 'post':
         mode_post()
     else:
         print(f"ERROR! Unknown mode: '{mode}'. Use 'pre' or 'post'.")
-        usage()
+        usage(1)
 
 
 if __name__ == "__main__":
