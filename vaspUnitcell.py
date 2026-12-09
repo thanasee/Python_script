@@ -11,7 +11,7 @@ import spglib
 def usage():
     """Print usage information and exit."""
     print("""
-Usage: vaspPrimitive.py <input> <output>
+Usage: vaspUnitcell.py <input> <output>
 
 This script finds the spglib standard primitive cell of a structure and writes
 it as a VASP5 POSCAR with a along x and b in the xy plane, keeping the input
