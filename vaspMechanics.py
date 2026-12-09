@@ -42,7 +42,8 @@ def read_structure(poscar_file):
         print(f"ERROR!\nFile: {poscar_file} does not exist.")
         exit(1)
 
-    return read(poscar_file)
+    # format='vasp' so any file name works (ASE guesses the format only from names like POSCAR/CONTCAR)
+    return read(poscar_file, format='vasp')
 
 
 def read_elastic_tensor(outcar_file):
@@ -94,42 +95,162 @@ def read_elastic_tensor(outcar_file):
     return elastic_coef
 
 
-def get_2d_lattice_type(structure):
-    """Determine the 2D lattice type from cell parameters.
+# Symmetry tolerance (Angstrom) for the 2D layer group and the tensor symmetrization
+SYMPREC = 1e-3
 
-    Classifies the in-plane lattice as square, rectangular, hexagonal,
-    or oblique based on lattice lengths a, b and the angle gamma.
+
+def get_2d_lattice_type(lattice_matrix, length_tol=1e-4, angle_tol=1e-2):
+    """Classify the 2D Bravais lattice from the in-plane cell vectors a and b.
+
+    The two vectors are first Gauss-reduced (|a| <= |b|, |a.b| <= |a|^2/2,
+    gamma in [60, 90] degrees), so the result does not depend on the choice
+    of cell vectors. Only the cell shape is used (no atoms); this is the
+    fallback when spglib has no layer-group support.
+
+    Parameters
+    ----------
+    lattice_matrix : np.ndarray, shape (3, 3)
+        Lattice vectors as rows (Angstrom); c is the vacuum direction.
+    length_tol : float
+        Relative tolerance for equal lengths.
+    angle_tol : float
+        Tolerance for the angle gamma (degrees).
+
+    Returns
+    -------
+    lattice_type : str
+        'square', 'rectangular', 'centered_rectangular', 'hexagonal' or 'oblique'.
+    """
+
+    a, b = np.array(lattice_matrix[0], float), np.array(lattice_matrix[1], float)
+    while True:                                   # 2D Gauss reduction
+        if a @ a > b @ b:
+            a, b = b, a
+        m = np.round((a @ b) / (a @ a))
+        if m == 0:
+            break
+        b = b - m * a
+    if a @ b < 0:
+        b = -b                                    # gamma in [60, 90]
+
+    length_a, length_b = np.linalg.norm(a), np.linalg.norm(b)
+    gamma = np.degrees(np.arccos(np.clip(a @ b / (length_a * length_b), -1., 1.)))
+    equal_length = np.isclose(length_a, length_b, rtol=length_tol, atol=0.)
+    half_projection = np.isclose(2. * (a @ b), a @ a, rtol=length_tol, atol=0.)   # b.a = |a|^2/2
+
+    if np.abs(gamma - 90.) <= angle_tol:
+        return 'square' if equal_length else 'rectangular'
+    if equal_length and np.abs(gamma - 60.) <= angle_tol:
+        return 'hexagonal'
+    if equal_length or half_projection:
+        return 'centered_rectangular'
+    return 'oblique'
+
+
+def get_2d_symmetry(structure, symprec=SYMPREC):
+    """Find the layer group of a 2D structure (vacuum along c) with spglib.
+
+    The lattice type follows from the layer-group number:
+        1-7 oblique, 8-48 rectangular (centered if the symbol starts
+        with 'c'), 49-64 square, 65-80 hexagonal.
+    The in-plane Cartesian 2x2 block of every symmetry operation is returned
+    for the tensor symmetrization. If spglib is missing or too old, the
+    lattice type comes from the cell shape only and no operations are returned.
 
     Parameters
     ----------
     structure : ase.Atoms
         ASE Atoms object containing the crystal structure.
+    symprec : float
+        Symmetry tolerance in Angstrom.
 
     Returns
     -------
     lattice_type : str
-        One of 'square', 'rectangular', 'hexagonal', or 'oblique'.
+        'square', 'rectangular', 'centered_rectangular', 'hexagonal' or 'oblique'.
+    description : str
+        Text for the output, e.g. 'layer group No. 78, p-6m2'.
+    rotations_2d : list of np.ndarray (2, 2) or None
+        In-plane Cartesian rotation blocks, or None without spglib.
     """
 
-    length_a = structure.cell.cellpar()[0]
-    length_b = structure.cell.cellpar()[1]
-    gamma    = structure.cell.cellpar()[5]
+    lattice_matrix = np.array(structure.cell)
+    try:
+        import spglib
+        get_layer = spglib.get_symmetry_layerdataset
+    except (ImportError, AttributeError):
+        print("WARNING! spglib with layer-group support (get_symmetry_layerdataset) was not found.")
+        print("         The lattice type is taken from the cell shape and the tensor is not symmetrized.")
+        return get_2d_lattice_type(lattice_matrix), "from cell shape only", None
 
-    if np.abs(gamma - 90.) < 1e-5:
-        return 'square' if np.abs(length_a - length_b) < 1e-8 else 'rectangular'
-    elif (np.abs(gamma - 60.) < 1e-5 or np.abs(gamma - 120.) < 1e-5) and np.abs(length_a - length_b) < 1e-8:
-        return 'hexagonal'
+    cell = (lattice_matrix, structure.get_scaled_positions(), structure.get_atomic_numbers())
+    dataset = get_layer(cell, aperiodic_dir=2, symprec=symprec)
+    if dataset is None:
+        print("WARNING! spglib could not find the layer group. The lattice type is taken from the cell shape.")
+        return get_2d_lattice_type(lattice_matrix), "from cell shape only", None
+
+    number = dataset.number
+    symbol = dataset.international.strip()
+    if number <= 7:
+        lattice_type = 'oblique'
+    elif number <= 48:
+        lattice_type = 'centered_rectangular' if symbol.startswith('c') else 'rectangular'
+    elif number <= 64:
+        lattice_type = 'square'
     else:
-        return 'oblique'
+        lattice_type = 'hexagonal'
+
+    # Fractional rotation R acts as f' = R f; in Cartesian (lattice rows) R_cart = L^T R L^-T
+    rotations_2d = []
+    for rotation in dataset.rotations:
+        rotation_cartesian = lattice_matrix.T @ rotation @ np.linalg.inv(lattice_matrix.T)
+        rotations_2d.append(rotation_cartesian[:2, :2])
+
+    return lattice_type, f"layer group No. {number}, {symbol}", rotations_2d
 
 
-def compute_elastic_2d(structure, elastic_coef):
-    """Extract the 2D elastic tensor from the 3D VASP elastic tensor.
+def symmetrize_elastic_2d(elastic_2d, rotations_2d):
+    """Average a 2D elastic tensor over the in-plane symmetry operations.
+
+    The Voigt matrix (11, 22, 12 with engineering shear) is expanded to the
+    full tensor C_ijkl, rotated by every operation Q (C'_ijkl = Q_ia Q_jb
+    Q_kc Q_ld C_abcd), averaged and contracted back. Components that the
+    symmetry forbids become exactly zero in the actual Cartesian frame, and
+    symmetry-equal components become equal, whatever the cell orientation.
+
+    Parameters
+    ----------
+    elastic_2d   : np.ndarray, shape (3, 3) — 2D elastic tensor in Voigt notation (N/m)
+    rotations_2d : list of np.ndarray (2, 2) — in-plane Cartesian rotation blocks
+
+    Returns
+    -------
+    np.ndarray, shape (3, 3) — symmetrized 2D elastic tensor in Voigt notation (N/m)
+    """
+
+    voigt = {(0, 0): 0, (1, 1): 1, (0, 1): 2, (1, 0): 2}
+    tensor = np.zeros((2, 2, 2, 2))
+    for (i, j), p in voigt.items():
+        for (k, l), q in voigt.items():
+            tensor[i, j, k, l] = elastic_2d[p, q]
+
+    average = np.zeros_like(tensor)
+    for Q in rotations_2d:
+        average += np.einsum('ia,jb,kc,ld,abcd->ijkl', Q, Q, Q, Q, tensor)
+    average /= len(rotations_2d)
+
+    pairs = [(0, 0), (1, 1), (0, 1)]
+    return np.array([[average[i, j, k, l] for (k, l) in pairs] for (i, j) in pairs])
+
+
+def compute_elastic_2d(structure, elastic_coef, symprec=SYMPREC):
+    """Extract and symmetrize the 2D elastic tensor from the 3D VASP elastic tensor.
 
     Projects the 3D elastic tensor onto the 2D in-plane subspace by
-    multiplying by the out-of-plane thickness (factor_2d), converting
-    units from GPa to N/m. Off-diagonal terms C16 and C26 are set to
-    zero for non-oblique lattices as required by 2D lattice symmetry.
+    multiplying by the out-of-plane cell height (factor_2d), converting
+    units from GPa to N/m, then averages it over the layer-group operations
+    (see symmetrize_elastic_2d). The same symmetrized tensor is written to
+    Elastic.dat and used for the stability check and E, v, G.
 
     Parameters
     ----------
@@ -137,17 +258,17 @@ def compute_elastic_2d(structure, elastic_coef):
         ASE Atoms object containing the crystal structure.
     elastic_coef : np.ndarray, shape (6, 6)
         3D elastic tensor in Voigt notation (GPa).
+    symprec : float
+        Symmetry tolerance in Angstrom.
 
     Returns
     -------
     elastic_2d : np.ndarray, shape (3, 3)
-        2D elastic tensor in Voigt notation (N/m).
-    C11, C22, C12, C66 : float
-        In-plane elastic constants (N/m).
-    C16, C26 : float
-        Off-diagonal elastic constants (N/m); zero for non-oblique lattices.
+        Symmetrized 2D elastic tensor in Voigt notation (N/m).
     factor_2d : float
-        Out-of-plane thickness in nm, used for GPa*nm to N/m conversion.
+        Out-of-plane cell height in nm, used for GPa*nm to N/m conversion.
+    description : str
+        Lattice type and layer group, for Elastic.dat.
     """
 
     vector_a = structure.cell[0]
@@ -158,34 +279,51 @@ def compute_elastic_2d(structure, elastic_coef):
     vector_n    = area_vector / np.linalg.norm(area_vector)
     factor_2d   = np.abs(vector_c @ vector_n) * 0.1  # Angstrom to nm
 
-    elastic_2d = elastic_coef[np.ix_([0, 1, 5], [0, 1, 5])] * factor_2d  # Convert unit GPa*nm to N/m
+    # The 2D tensor uses the Cartesian xx, yy, xy components, so the layer must lie in the xy plane
+    if np.abs(vector_n[2]) < 1. - 1e-6:
+        print("WARNING! The a and b vectors are not in the xy plane; the in-plane xx, yy, xy components")
+        print("         of the VASP tensor do not describe the layer. Rotate the cell so c is along z.")
 
-    lattice_type = get_2d_lattice_type(structure)
-    print(f"This material is {lattice_type}.")
+    raw_2d = elastic_coef[np.ix_([0, 1, 5], [0, 1, 5])] * factor_2d  # Convert unit GPa*nm to N/m
 
-    oblique = (lattice_type == 'oblique')
+    lattice_type, description, rotations_2d = get_2d_symmetry(structure, symprec)
+    print(f"This material is {lattice_type} ({description}).")
 
-    C11 = elastic_2d[0, 0]
-    C22 = elastic_2d[1, 1]
-    C12 = elastic_2d[0, 1]
-    C66 = elastic_2d[2, 2]
-    C16 = elastic_2d[0, 2] if oblique else 0.
-    C26 = elastic_2d[1, 2] if oblique else 0.
+    if rotations_2d is None:
+        return raw_2d, factor_2d, f"{lattice_type} ({description}), not symmetrized"
 
-    return elastic_2d, C11, C22, C12, C66, C16, C26, factor_2d
+    elastic_2d = symmetrize_elastic_2d(raw_2d, rotations_2d)
+    deviation = np.max(np.abs(elastic_2d - raw_2d))
+    scale = max(np.max(np.abs(raw_2d)), 1e-12)
+    print(f"REMIND! The 2D tensor is averaged over {len(rotations_2d)} symmetry operation(s) "
+          f"(largest change {deviation:.4f} N/m).")
+    if deviation > 0.01 * scale:
+        print(f"WARNING! The symmetrization changed the tensor by more than 1% "
+              f"({deviation:.4f} N/m of {scale:.4f} N/m).")
+        print("         Check the convergence of the elastic calculation, or lower SYMPREC.")
+
+    return elastic_2d, factor_2d, f"{lattice_type} ({description}), symmetrized"
 
 
-def write_elastic_2d(C11, C22, C12, C66, C16, C26):
+def write_elastic_2d(elastic_2d, description):
     """Print and write the 2D elastic tensor to Elastic.dat.
 
     Parameters
     ----------
-    C11, C22, C12, C66, C16, C26 : float
-        2D elastic constants (N/m).
+    elastic_2d  : np.ndarray, shape (3, 3)
+        2D elastic tensor in Voigt notation (N/m).
+    description : str
+        Lattice type and layer group, written as a '#' line.
     """
+
+    # print 0.0000, not -0.0000, for components that symmetry sets to zero
+    tensor = np.where(np.abs(elastic_2d) < 5e-5, 0., elastic_2d)
+    C11, C22, C12 = tensor[0, 0], tensor[1, 1], tensor[0, 1]
+    C16, C26, C66 = tensor[0, 2], tensor[1, 2], tensor[2, 2]
 
     header = (
         "# Elastic tensor(N/m)\n"
+        f"# {description}\n"
         "#     C11         C12         C16\n"
         "#     C12         C22         C26\n"
         "#     C16         C26         C66\n\n"
@@ -198,13 +336,7 @@ def write_elastic_2d(C11, C22, C12, C66, C16, C26):
     with open('Elastic.dat', 'w') as o:
         o.write(header + rows)
 
-    print("\n# Elastic tensor(N/m)\n"
-          "#     C11         C12         C16\n"
-          "#     C12         C22         C26\n"
-          "#     C16         C26         C66\n\n"
-          f"   {C11:>11.4f} {C12:>11.4f} {C16:>11.4f}\n"
-          f"   {C12:>11.4f} {C22:>11.4f} {C26:>11.4f}\n"
-          f"   {C16:>11.4f} {C26:>11.4f} {C66:>11.4f}\n")
+    print("\n" + header + rows)
 
 
 def check_stability_2d(elastic_2d, factor_2d):
@@ -327,24 +459,24 @@ def write_directional_properties_2d(degrees, young_modulus, poisson_ratio, shear
 
     with open('Young.dat', 'w') as o:
         o.write("# Young's Modulus\n")
-        o.write("#  Degree(\u00B0)  Y(N/m)\n")
+        o.write("#  Degree(°)  Y(N/m)\n")
         for dg, y in zip(degrees, young_modulus):
             o.write(f" {dg:>6.1f}      {y:>12.8f}\n")
 
     with open('Poisson.dat', 'w') as o:
         o.write("# Poisson's Ratio\n")
         if (poisson_ratio < 0.).any():
-            o.write("#  Degree(\u00B0) v             |v|\n")
+            o.write("#  Degree(°) v             |v|\n")
             for dg, nu in zip(degrees, poisson_ratio):
                 o.write(f" {dg:>6.1f}    {nu:>12.8f}   {abs(nu):>12.8f}\n")
         else:
-            o.write("#  Degree(\u00B0) v\n")
+            o.write("#  Degree(°) v\n")
             for dg, nu in zip(degrees, poisson_ratio):
                 o.write(f" {dg:>6.1f}   {nu:>12.8f}\n")
 
     with open('Shear.dat', 'w') as o:
         o.write("# Shear modulus\n")
-        o.write("#  Degree(\u00B0)  G(N/m)\n")
+        o.write("#  Degree(°)  G(N/m)\n")
         for dg, g in zip(degrees, shear_modulus):
             o.write(f" {dg:>6.1f}      {g:>12.8f}\n")
 
@@ -398,7 +530,7 @@ def write_max_min(max_min):
 def run_2d(structure, elastic_coef):
     """Run the full 2D mechanical analysis pipeline.
 
-    Computes the 2D elastic tensor, writes it to file, checks mechanical
+    Computes the symmetrized 2D elastic tensor, writes it to file, checks mechanical
     stability, then computes and writes angle-dependent Young's modulus,
     Poisson's ratio, and shear modulus, and reports their extreme values.
 
@@ -410,8 +542,8 @@ def run_2d(structure, elastic_coef):
         3D elastic tensor in Voigt notation (GPa).
     """
 
-    elastic_2d, C11, C22, C12, C66, C16, C26, factor_2d = compute_elastic_2d(structure, elastic_coef)
-    write_elastic_2d(C11, C22, C12, C66, C16, C26)
+    elastic_2d, factor_2d, description = compute_elastic_2d(structure, elastic_coef)
+    write_elastic_2d(elastic_2d, description)
     check_stability_2d(elastic_2d, factor_2d)
     degrees, young_modulus, poisson_ratio, shear_modulus, max_min = compute_directional_properties_2d(elastic_2d)
     write_directional_properties_2d(degrees, young_modulus, poisson_ratio, shear_modulus)
@@ -653,12 +785,12 @@ def print_and_write_mechanical_properties_3d(props):
         f"Young's Modulus               (E)  : {E:>10.4f} GPa\n"
         f"Poisson's Ratio               (v)  : {v:>10.4f}\n"
         f"P-wave Modulus                (M)  : {M:>10.4f} GPa\n"
-        f"Lam\u00e9's first parameter        (L)  : {L:>10.4f} GPa\n"
+        f"Lamé's first parameter        (L)  : {L:>10.4f} GPa\n"
         f"Pugh's Ratio                  (P)  : {P:>10.4f}\n"
         f"Transverse sound velocity     (v_t): {vt:>10.4f} m/s\n"
         f"Longitudinal sound velocity   (v_l): {vl:>10.4f} m/s\n"
         f"Mean sound velocity           (v_m): {vm:>10.4f} m/s\n"
-        f"Debye temperature             (\u03B8_D): {tD:>10.4f} K\n"
+        f"Debye temperature             (θ_D): {tD:>10.4f} K\n"
     )
 
     aniso_str = (
@@ -684,12 +816,12 @@ def print_and_write_mechanical_properties_3d(props):
         o.write(f"Young's Modulus               (E)  : {E:>10.4f} GPa\n")
         o.write(f"Poisson's Ratio               (v)  : {v:>10.4f}\n")
         o.write(f"P-wave Modulus                (M)  : {M:>10.4f} GPa\n")
-        o.write(f"Lam\u00e9's first parameter        (L)  : {L:>10.4f} GPa\n")
+        o.write(f"Lamé's first parameter        (L)  : {L:>10.4f} GPa\n")
         o.write(f"Pugh's Ratio                  (P)  : {P:>10.4f}\n")
         o.write(f"Transverse sound velocity     (v_t): {vt:>10.4f} m/s\n")
         o.write(f"Longitudinal sound velocity   (v_l): {vl:>10.4f} m/s\n")
         o.write(f"Mean sound velocity           (v_m): {vm:>10.4f} m/s\n")
-        o.write(f"Debye temperature             (\u03B8_D): {tD:>10.4f} K\n")
+        o.write(f"Debye temperature             (θ_D): {tD:>10.4f} K\n")
 
     with open('Anisotropy.dat', 'w') as o:
         o.write("# Anisotropic analysis\n")
@@ -750,7 +882,7 @@ def main():
             run_3d(structure, elastic_coef)
             break
         else:
-            print("WARNING! Wrong input")
+            print("ERROR! Choose again.")
 
 
 if __name__ == '__main__':
