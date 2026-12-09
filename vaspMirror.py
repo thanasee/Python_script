@@ -12,7 +12,7 @@ def usage():
 Usage: vaspMirror.py <input> <output>
 
 This script support VASP5 Structure file format (i.e. POSCAR)
-for reflect Structure file along cartesian coordinates.
+for reflect Structure file (lattice and atoms) across a Cartesian plane.
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
@@ -414,11 +414,21 @@ def write_POSCAR(filepath, lattice_matrix, elements, atom_counts, positions_cart
             o.write(f"   {labels[i]:>6s}\n")
 
 
-def reflect(positions_cartesian):
-    """Reflect atomic positions in Cartesian space across a user-chosen plane.
+def reflect(lattice_matrix, positions_direct):
+    """Reflect the structure (lattice and atoms) across a user-chosen Cartesian plane.
 
     Prompts the user to select a reflection plane (XY, XZ, or YZ) and negates
-    the corresponding Cartesian component of every atomic position.
+    the corresponding Cartesian component of the lattice vectors and of every
+    atomic position. Mirroring the lattice together with the atoms keeps the
+    fractional coordinates, so every interatomic distance, including those to
+    periodic images, is unchanged in any cell.
+
+    A mirror turns a right-handed cell into a left-handed one, which VASP
+    rejects (negative triple product). The lattice vector with the largest
+    component along the mirror normal is therefore reversed, with its
+    fractional coordinate replaced by 1 - f. This describes the same crystal;
+    for an axis-aligned cell the lattice comes back unchanged and only that
+    fractional coordinate is flipped.
 
     Reflection axes:
         XY plane → negate Z (index 2)
@@ -427,11 +437,14 @@ def reflect(positions_cartesian):
 
     Parameters
     ----------
-    positions_cartesian : np.ndarray, shape (N, 3) — Cartesian coordinates in Å
+    lattice_matrix   : np.ndarray, shape (3, 3) — row vectors of the lattice in Å
+    positions_direct : np.ndarray, shape (N, 3) — fractional coordinates
 
     Returns
     -------
+    new_lattice_matrix      : np.ndarray, shape (3, 3) — mirrored, right-handed lattice in Å
     new_positions_cartesian : np.ndarray, shape (N, 3) — reflected Cartesian coordinates in Å
+    new_positions_direct    : np.ndarray, shape (N, 3) — fractional coordinates in [0, 1)
     """
 
     print("""
@@ -453,9 +466,19 @@ Choice of reflection plane
     axis = {1: 2, 2: 1, 3: 0}[option]
     reflect_plane = np.array([-1. if i == axis else 1. for i in range(3)])
 
-    new_positions_cartesian = positions_cartesian * reflect_plane
+    # Mirror the lattice; fractional coordinates are unchanged
+    new_lattice_matrix = lattice_matrix * reflect_plane
+    new_positions_direct = positions_direct.copy()
 
-    return new_positions_cartesian
+    # Restore a right-handed cell by reversing the vector most along the mirror normal
+    flip = np.argmax(np.abs(new_lattice_matrix[:, axis]))
+    new_lattice_matrix[flip] *= -1.0
+    new_positions_direct[:, flip] = -new_positions_direct[:, flip]
+    new_positions_direct %= 1.0
+
+    new_positions_cartesian = direct_to_cartesian(new_lattice_matrix, new_positions_direct)
+
+    return new_lattice_matrix, new_positions_cartesian, new_positions_direct
 
 
 def main():
@@ -466,13 +489,13 @@ def main():
         usage()
 
     unmirror = read_POSCAR(argv[1])
-    reflect_positions_cartesian = reflect(unmirror["positions_cartesian"])
-    reflect_positions_direct = cartesian_to_direct(unmirror["lattice_matrix"], reflect_positions_cartesian)
+    reflect_lattice_matrix, reflect_positions_cartesian, reflect_positions_direct = reflect(
+        unmirror["lattice_matrix"], unmirror["positions_direct"])
     mapping = mapping_elements(unmirror["elements"], unmirror["atom_counts"], reflect_positions_cartesian,
                                reflect_positions_direct, unmirror["species"], unmirror["selective_dynamics"],
                                unmirror["flags"])
     labels = define_labels(mapping["elements"], mapping["atom_counts"])
-    write_POSCAR(argv[2], unmirror["lattice_matrix"], mapping["elements"], mapping["atom_counts"],
+    write_POSCAR(argv[2], reflect_lattice_matrix, mapping["elements"], mapping["atom_counts"],
                  mapping["positions_cartesian"], mapping["positions_direct"], unmirror["selective_dynamics"],
                  mapping["flags"], labels)
 
