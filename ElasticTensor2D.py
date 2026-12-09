@@ -31,6 +31,8 @@ ANGSTROM = 1e-10
 ALL_STRAIN = ['C11', 'C22', 'C11_C22_2C12', 'C66']
 STRAIN_RANGE = np.linspace(-0.02, 0.02, 9)
 ZERO_STRAIN_IDX = len(STRAIN_RANGE) // 2
+# Symmetry tolerance (Å) for the 2D layer group and the tensor symmetrization
+SYMPREC = 1e-3
 METHOD_CHOICES = {'1': ['energy'], 'energy': ['energy'],
                   '2': ['stress'], 'stress': ['stress'],
                   '3': ['energy', 'stress'], 'both': ['energy', 'stress']}
@@ -428,53 +430,217 @@ def write_POSCAR(filepath, lattice_matrix, elements, atom_counts, positions_cart
             o.write(f"   {labels[i]:>6s}\n")
 
 
-def get_2d_lattice_type(lattice_matrix):
-    """Classify the 2D Bravais lattice type from the in-plane lattice vectors.
+def get_2d_lattice_type(lattice_matrix, length_tol=1e-4, angle_tol=1e-2):
+    """Classify the 2D Bravais lattice from the in-plane cell vectors a and b.
 
-    Compares the in-plane lattice lengths (a, b) and the angle γ between them
-    to identify the crystal system according to the standard 2D classification:
-
-        square      : γ = 90°  and  a = b
-        rectangular : γ = 90°  and  a ≠ b
-        hexagonal   : γ = 60° or 120°  and  a = b
-        oblique     : all other cases
+    The two vectors are first Gauss-reduced (|a| <= |b|, |a.b| <= |a|^2/2,
+    gamma in [60, 90] degrees), so the result does not depend on the choice
+    of cell vectors. Only the cell shape is used (no atoms); this is the
+    fallback when spglib has no layer-group support.
 
     Parameters
     ----------
-    lattice_matrix : np.ndarray, shape (3, 3) — row vectors of the lattice in Å
+    lattice_matrix : np.ndarray, shape (3, 3) — row vectors of the lattice in Å (c = vacuum)
+    length_tol     : float — relative tolerance for equal lengths
+    angle_tol      : float — tolerance for gamma in degrees
 
     Returns
     -------
-    str : one of 'square', 'rectangular', 'hexagonal', 'oblique'
+    str : 'square', 'rectangular', 'centered_rectangular', 'hexagonal' or 'oblique'
     """
 
-    length_a = np.linalg.norm(lattice_matrix[0])
-    length_b = np.linalg.norm(lattice_matrix[1])
-    gamma = np.degrees(np.arccos(np.clip((lattice_matrix[0] @ lattice_matrix[1]) /
-                                         (length_a * length_b), -1., 1.)))
+    a, b = np.array(lattice_matrix[0], float), np.array(lattice_matrix[1], float)
+    while True:                                   # 2D Gauss reduction
+        if a @ a > b @ b:
+            a, b = b, a
+        m = np.round((a @ b) / (a @ a))
+        if m == 0:
+            break
+        b = b - m * a
+    if a @ b < 0:
+        b = -b                                    # gamma in [60, 90]
 
-    if np.abs(gamma - 90.) < 1e-5:
-        return 'square' if np.abs(length_a - length_b) < 1e-8 else 'rectangular'
-    elif ((np.abs(gamma - 60.) < 1e-5 or np.abs(gamma - 120.) < 1e-5)
-          and np.abs(length_a - length_b) < 1e-8):
+    length_a, length_b = np.linalg.norm(a), np.linalg.norm(b)
+    gamma = np.degrees(np.arccos(np.clip(a @ b / (length_a * length_b), -1., 1.)))
+    equal_length = np.isclose(length_a, length_b, rtol=length_tol, atol=0.)
+    half_projection = np.isclose(2. * (a @ b), a @ a, rtol=length_tol, atol=0.)   # b.a = |a|^2/2
+
+    if np.abs(gamma - 90.) <= angle_tol:
+        return 'square' if equal_length else 'rectangular'
+    if equal_length and np.abs(gamma - 60.) <= angle_tol:
         return 'hexagonal'
+    if equal_length or half_projection:
+        return 'centered_rectangular'
+    return 'oblique'
+
+
+def symmetrize_elastic_2d(elastic_tensor, rotations_2d):
+    """Average a 2D elastic tensor over the in-plane symmetry operations.
+
+    The Voigt matrix (11, 22, 12 with engineering shear) is expanded to the
+    full tensor C_ijkl, rotated by every operation Q (C'_ijkl = Q_ia Q_jb
+    Q_kc Q_ld C_abcd), averaged and contracted back. Components that the
+    symmetry forbids become exactly zero in the actual Cartesian frame, and
+    symmetry-equal components become equal, whatever the cell orientation.
+
+    Parameters
+    ----------
+    elastic_tensor : np.ndarray (3, 3) — 2D elastic tensor in Voigt notation (N/m)
+    rotations_2d   : list of np.ndarray (2, 2) — in-plane Cartesian rotation blocks
+
+    Returns
+    -------
+    np.ndarray (3, 3) — symmetrized 2D elastic tensor in Voigt notation (N/m)
+    """
+
+    voigt = {(0, 0): 0, (1, 1): 1, (0, 1): 2, (1, 0): 2}
+    tensor = np.zeros((2, 2, 2, 2))
+    for (i, j), p in voigt.items():
+        for (k, l), q in voigt.items():
+            tensor[i, j, k, l] = elastic_tensor[p, q]
+
+    average = np.zeros_like(tensor)
+    for Q in rotations_2d:
+        average += np.einsum('ia,jb,kc,ld,abcd->ijkl', Q, Q, Q, Q, tensor)
+    average /= len(rotations_2d)
+
+    pairs = [(0, 0), (1, 1), (0, 1)]
+    return np.array([[average[i, j, k, l] for (k, l) in pairs] for (i, j) in pairs])
+
+
+def get_2d_symmetry(poscar, symprec=SYMPREC):
+    """Find the layer group of the 2D structure (vacuum along c) with spglib.
+
+    The lattice type follows from the layer-group number:
+        1-7 oblique, 8-48 rectangular (centered if the symbol starts
+        with 'c'), 49-64 square, 65-80 hexagonal.
+    The in-plane Cartesian 2x2 block of every operation is kept for the
+    tensor symmetrization. 'coupled' tells whether the symmetry allows
+    non-zero C16 and C26 in the actual Cartesian frame (tested by
+    symmetrizing a generic tensor); only then are the C16/C26 strain sets
+    of the energy-strain method needed.
+
+    Without spglib layer-group support, the lattice type comes from the cell
+    shape; C16 and C26 are then taken as allowed for oblique and centered
+    rectangular cells only, which assumes that the mirror lines of
+    rectangular and square cells lie along x and y.
+
+    Parameters
+    ----------
+    poscar  : dict  — output of read_POSCAR()
+    symprec : float — symmetry tolerance in Å
+
+    Returns
+    -------
+    dict with keys:
+        lattice_type : str  — 'square', 'rectangular', 'centered_rectangular', 'hexagonal' or 'oblique'
+        description  : str  — lattice type and layer group, for the output files
+        rotations_2d : list of np.ndarray (2, 2) or None — in-plane Cartesian rotation blocks
+        coupled      : bool — True if C16, C26 can be non-zero
+    """
+
+    lattice_matrix = poscar["lattice_matrix"]
+
+    area_vector = np.cross(lattice_matrix[0], lattice_matrix[1])
+    if np.abs(area_vector[2]) / np.linalg.norm(area_vector) < 1. - 1e-6:
+        print("WARNING! The a and b vectors are not in the xy plane; the strains and stresses")
+        print("         are applied and read in Cartesian x, y. Rotate the cell so c is along z.")
+
+    dataset = None
+    try:
+        import spglib
+        numbers = [_ELEMENT_SYMBOLS.index(symbol) + 1 for symbol in poscar["species"]]
+        cell = (lattice_matrix, poscar["positions_direct"], numbers)
+        dataset = spglib.get_symmetry_layerdataset(cell, aperiodic_dir=2, symprec=symprec)
+    except (ImportError, AttributeError):
+        print("WARNING! spglib with layer-group support (get_symmetry_layerdataset) was not found.")
+
+    if dataset is None:
+        lattice_type = get_2d_lattice_type(lattice_matrix)
+        print("WARNING! The lattice type is taken from the cell shape and the tensor is not symmetrized.")
+        return {"lattice_type": lattice_type,
+                "description":  f"{lattice_type} (from cell shape only)",
+                "rotations_2d": None,
+                "coupled":      lattice_type in ('oblique', 'centered_rectangular')}
+
+    number = dataset.number
+    symbol = dataset.international.strip()
+    if number <= 7:
+        lattice_type = 'oblique'
+    elif number <= 48:
+        lattice_type = 'centered_rectangular' if symbol.startswith('c') else 'rectangular'
+    elif number <= 64:
+        lattice_type = 'square'
     else:
-        return 'oblique'
+        lattice_type = 'hexagonal'
+
+    # Fractional rotation R acts as f' = R f; in Cartesian (lattice rows) R_cart = L^T R L^-T
+    rotations_2d = [(lattice_matrix.T @ rotation @ np.linalg.inv(lattice_matrix.T))[:2, :2]
+                    for rotation in dataset.rotations]
+
+    generic = np.array([[3.0, 1.1, 0.7], [1.1, 2.3, 0.4], [0.7, 0.4, 1.7]])
+    test = symmetrize_elastic_2d(generic, rotations_2d)
+    coupled = max(np.abs(test[0, 2]), np.abs(test[1, 2])) > 1e-8
+
+    return {"lattice_type": lattice_type,
+            "description":  f"{lattice_type} (layer group No. {number}, {symbol})",
+            "rotations_2d": rotations_2d,
+            "coupled":      coupled}
 
 
-def get_strain_types(crystal_system, method):
+def apply_symmetry(elastic_tensor, symmetry):
+    """Impose the layer-group symmetry on a fitted 2D elastic tensor.
+
+    With spglib, the tensor is averaged over the layer-group operations and
+    the largest change is reported (WARNING above 1% of the largest
+    component). Without spglib, C16 and C26 are set to zero when they are not
+    allowed (see get_2d_symmetry()).
+
+    Parameters
+    ----------
+    elastic_tensor : np.ndarray (3, 3) — fitted 2D elastic tensor in N/m
+    symmetry       : dict              — output of get_2d_symmetry()
+
+    Returns
+    -------
+    np.ndarray (3, 3) — symmetrized elastic tensor in N/m
+    """
+
+    if symmetry["rotations_2d"] is None:
+        tensor = elastic_tensor.copy()
+        if not symmetry["coupled"]:
+            tensor[0, 2] = tensor[2, 0] = tensor[1, 2] = tensor[2, 1] = 0.
+            print(f"REMIND! C16, C26 set to 0 for the {symmetry['lattice_type']} cell "
+                  "(assumes mirror lines along x and y).")
+        return tensor
+
+    tensor = symmetrize_elastic_2d(elastic_tensor, symmetry["rotations_2d"])
+    deviation = np.max(np.abs(tensor - elastic_tensor))
+    scale = max(np.max(np.abs(elastic_tensor)), 1e-12)
+    print(f"REMIND! The tensor is averaged over {len(symmetry['rotations_2d'])} symmetry operation(s) "
+          f"(largest change {deviation:.4f} N/m).")
+    if deviation > 0.01 * scale:
+        print(f"WARNING! The symmetrization changed the tensor by more than 1% "
+              f"({deviation:.4f} N/m of {scale:.4f} N/m).")
+        print("         Check the convergence of the strain calculations, or lower SYMPREC.")
+
+    return tensor
+
+
+def get_strain_types(symmetry, method):
     """Return the list of strain deformation types required for the given crystal system and method.
 
-    Energy-strain: square, rectangular, and hexagonal lattices require four
-    strain types to determine C11, C22, C12, and C66. Oblique lattices
-    additionally require two mixed strain types to resolve C16 and C26.
+    Energy-strain: four strain types determine C11, C22, C12, and C66. Two
+    mixed strain types are added to resolve C16 and C26 whenever the layer
+    symmetry allows them in the actual Cartesian frame (symmetry["coupled"]),
+    e.g. oblique cells or a centered-rectangular cell given in its rhombic form.
 
     Stress-strain: the three single-component strain types C11, C22, and C66
     give one column of the elastic tensor each, for every lattice type.
 
     Parameters
     ----------
-    crystal_system : str — output of get_2d_lattice_type()
+    symmetry       : dict — output of get_2d_symmetry()
     method         : str — 'energy' or 'stress'
 
     Returns
@@ -486,7 +652,7 @@ def get_strain_types(crystal_system, method):
         return ['C11', 'C22', 'C66']
 
     strain_types = ALL_STRAIN.copy()
-    if crystal_system == 'oblique':
+    if symmetry["coupled"]:
         strain_types.extend(['C11_C66_2C16', 'C22_C66_2C26'])
 
     return strain_types
@@ -500,8 +666,8 @@ def build_strain_matrix(strain_type, strain):
         C22           : uniaxial strain along y
         C11_C22_2C12  : biaxial strain (x and y simultaneously)
         C66           : in-plane shear strain
-        C11_C66_2C16  : combined uniaxial-x and shear (oblique only)
-        C22_C66_2C26  : combined uniaxial-y and shear (oblique only)
+        C11_C66_2C16  : combined uniaxial-x and shear (when C16 is allowed)
+        C22_C66_2C26  : combined uniaxial-y and shear (when C26 is allowed)
 
     The shear components are halved (strain/2) to maintain the engineering
     convention where γ_xy = 2·ε_xy.
@@ -554,8 +720,10 @@ def applying_strain(lattice_matrix, strain_matrix):
 def read_OUTCAR(filepath):
     """Extract the final energy, stress tensor, and convergence status from a VASP OUTCAR file.
 
-    Convergence is determined by the presence of 'reached required accuracy'
-    anywhere in the file. The final energy is the last value E(sigma->0) on the
+    Convergence: for a relaxation the file must contain 'reached required
+    accuracy'. For a static run (NSW = 0 or IBRION = -1), VASP never prints
+    that line; the last electronic loop must instead end with 'aborting loop
+    because EDIFF is reached'. The final energy is the last value E(sigma->0) on the
     line containing 'energy  without entropy='. The final stress is the last
     'in kB' line, parsed with a regular expression so that fused fixed-width
     numbers (e.g. '-1234.56789-1234.56789') are split correctly.
@@ -569,7 +737,7 @@ def read_OUTCAR(filepath):
     dict with keys:
         energy    : float or None         — total energy in eV
         stress    : np.ndarray (6,) or None — stress in kB, VASP order and sign (XX YY ZZ XY YZ ZX)
-        converged : bool                  — True if the calculation reached required accuracy
+        converged : bool                  — True if the relaxation or the static SCF converged
     """
 
     outcar = {"energy": None, "stress": None, "converged": False}
@@ -581,9 +749,27 @@ def read_OUTCAR(filepath):
     with open(filepath, 'r') as f:
         outcar_lines = f.readlines()
 
-    outcar["converged"] = any('reached required accuracy' in line for line in outcar_lines)
-    if not outcar["converged"]:
-        print(f"WARNING! {filepath} has not reached required accuracy.")
+    nsw, ibrion = None, None
+    for line in outcar_lines:
+        match = re.match(r'\s*NSW\s*=\s*(-?\d+)', line)
+        if match and nsw is None:
+            nsw = int(match.group(1))
+        match = re.match(r'\s*IBRION\s*=\s*(-?\d+)', line)
+        if match and ibrion is None:
+            ibrion = int(match.group(1))
+        if nsw is not None and ibrion is not None:
+            break
+    static = nsw == 0 or ibrion == -1
+
+    if static:
+        loops = [line for line in outcar_lines if 'aborting loop' in line]
+        outcar["converged"] = bool(loops) and 'EDIFF is reached' in loops[-1]
+        if not outcar["converged"]:
+            print(f"WARNING! {filepath} (static run) has no converged electronic loop.")
+    else:
+        outcar["converged"] = any('reached required accuracy' in line for line in outcar_lines)
+        if not outcar["converged"]:
+            print(f"WARNING! {filepath} has not reached required accuracy.")
 
     for line in reversed(outcar_lines):
         if outcar["energy"] is None and 'energy  without entropy=' in line:
@@ -686,12 +872,35 @@ def fitting_strain_stress(strain_type, strain_range, strain_stress, thickness):
     return slopes
 
 
-def collect_outcars(crystal_system, methods, strain_range):
+def outcar_path(strain_type, strain):
+    """Return the OUTCAR path of one strain point.
+
+    The zero-strain point of every set is the same structure, so it is taken
+    from unstrain/OUTCAR. A <set>/strain+0.000/OUTCAR from an older run of
+    'pre' is used instead if it exists.
+
+    Parameters
+    ----------
+    strain_type : str   — strain set label
+    strain      : float — strain value δ
+
+    Returns
+    -------
+    str — path to the OUTCAR
+    """
+
+    if np.abs(strain) < 1e-12:
+        old_path = os.path.join(strain_type, "strain+0.000", 'OUTCAR')
+        return old_path if os.path.exists(old_path) else os.path.join('unstrain', 'OUTCAR')
+    return os.path.join(strain_type, f"strain{strain:+.3f}", 'OUTCAR')
+
+
+def collect_outcars(symmetry, methods, strain_range):
     """Read every OUTCAR needed by the selected methods once.
 
     Parameters
     ----------
-    crystal_system : str             — output of get_2d_lattice_type()
+    symmetry       : dict            — output of get_2d_symmetry()
     methods        : list[str]       — selected methods ('energy' and/or 'stress')
     strain_range   : np.ndarray (M,) — strain values δ
 
@@ -701,17 +910,22 @@ def collect_outcars(crystal_system, methods, strain_range):
     """
 
     strain_types = list(dict.fromkeys(strain_type for method in methods
-                                      for strain_type in get_strain_types(crystal_system, method)))
+                                      for strain_type in get_strain_types(symmetry, method)))
 
     outcars = {}
+    cache = {}   # unstrain/OUTCAR is shared by all sets; read each file once
     for strain_type in strain_types:
-        outcars[strain_type] = [read_OUTCAR(os.path.join(strain_type, f"strain{strain:+.3f}", 'OUTCAR'))
-                                for strain in strain_range]
+        outcars[strain_type] = []
+        for strain in strain_range:
+            path = outcar_path(strain_type, strain)
+            if path not in cache:
+                cache[path] = read_OUTCAR(path)
+            outcars[strain_type].append(cache[path])
 
     return outcars
 
 
-def collect_fitting_coef(method, crystal_system, outcars, strain_range, area, thickness):
+def collect_fitting_coef(method, symmetry, outcars, strain_range, area, thickness):
     """Fit each strain set of the given method from the collected OUTCAR data.
 
     Energy-strain requires a converged energy at every strain point.
@@ -722,7 +936,7 @@ def collect_fitting_coef(method, crystal_system, outcars, strain_range, area, th
     Parameters
     ----------
     method         : str                    — 'energy' or 'stress'
-    crystal_system : str                    — output of get_2d_lattice_type()
+    symmetry       : dict                   — output of get_2d_symmetry()
     outcars        : dict[str, list[dict]]  — output of collect_outcars()
     strain_range   : np.ndarray (M,)        — strain values δ
     area           : float                  — in-plane cell area in Å**2
@@ -737,11 +951,11 @@ def collect_fitting_coef(method, crystal_system, outcars, strain_range, area, th
 
     constants = {}
 
-    for strain_type in get_strain_types(crystal_system, method):
+    for strain_type in get_strain_types(symmetry, method):
 
         valid = True
         for strain, outcar in zip(strain_range, outcars[strain_type]):
-            filepath = os.path.join(strain_type, f"strain{strain:+.3f}", 'OUTCAR')
+            filepath = outcar_path(strain_type, strain)
             if not outcar["converged"]:  # missing or unconverged, already reported by read_OUTCAR()
                 valid = False
                 continue
@@ -767,23 +981,24 @@ def collect_fitting_coef(method, crystal_system, outcars, strain_range, area, th
     return constants
 
 
-def obtain_elastic_tensor(constants, crystal_system):
+def obtain_elastic_tensor(constants, symmetry):
     """Derive the 2D elastic tensor from the fitted strain-energy constants.
 
     The independent elastic constants are obtained from the fitted combinations:
         C12 = (C11 + C22 + 2C12  −  C11  −  C22) / 2
-        C16 = (C11 + C66 + 2C16  −  C11  −  C66) / 2   [oblique only]
-        C26 = (C22 + C66 + 2C26  −  C22  −  C66) / 2   [oblique only]
+        C16 = (C11 + C66 + 2C16  −  C11  −  C66) / 2   [when allowed by symmetry]
+        C26 = (C22 + C66 + 2C26  −  C22  −  C66) / 2   [when allowed by symmetry]
 
     The tensor is assembled as a symmetric 3×3 matrix in Voigt notation:
         | C11  C12  C16 |
         | C12  C22  C26 |
         | C16  C26  C66 |
+    and then averaged over the layer-group operations (apply_symmetry()).
 
     Parameters
     ----------
     constants      : dict[str, float or None] — output of collect_fitting_coef()
-    crystal_system : str                      — output of get_2d_lattice_type()
+    symmetry       : dict                     — output of get_2d_symmetry()
 
     Returns
     -------
@@ -803,7 +1018,7 @@ def obtain_elastic_tensor(constants, crystal_system):
     C16 = 0.
     C26 = 0.
 
-    if crystal_system == 'oblique':
+    if symmetry["coupled"]:
         C16 = (constants['C11_C66_2C16'] - C11 - C66) * 0.5
         C26 = (constants['C22_C66_2C26'] - C22 - C66) * 0.5
 
@@ -811,10 +1026,10 @@ def obtain_elastic_tensor(constants, crystal_system):
                                [C12, C22, C26],
                                [C16, C26, C66]])
 
-    return elastic_tensor
+    return apply_symmetry(elastic_tensor, symmetry)
 
 
-def obtain_elastic_tensor_stress(constants, crystal_system):
+def obtain_elastic_tensor_stress(constants, symmetry):
     """Assemble the 2D elastic tensor from the fitted strain-stress slopes.
 
     Each strain set gives one column of the elastic tensor:
@@ -822,13 +1037,13 @@ def obtain_elastic_tensor_stress(constants, crystal_system):
         C22 set (εyy = δ) : C12, C22, C26
         C66 set (γxy = δ) : C16, C26, C66
     The raw tensor is symmetrized as (C + Cᵀ)/2 and printed together with the
-    asymmetry of the off-diagonal terms. For square, rectangular, and hexagonal
-    lattices, C16 and C26 are then forced to zero by symmetry.
+    asymmetry of the off-diagonal terms, then averaged over the layer-group
+    operations (apply_symmetry()).
 
     Parameters
     ----------
     constants      : dict[str, np.ndarray or None] — output of collect_fitting_coef()
-    crystal_system : str                           — output of get_2d_lattice_type()
+    symmetry       : dict                          — output of get_2d_symmetry()
 
     Returns
     -------
@@ -848,8 +1063,8 @@ def obtain_elastic_tensor_stress(constants, crystal_system):
 
     elastic_tensor = (raw_tensor + raw_tensor.T) * 0.5
 
-    print("\n# Elastic tensor from stress-strain (N/m, symmetrized, before forcing)\n"
-          f"# Cell type: {crystal_system}\n"
+    print("\n# Elastic tensor from stress-strain (N/m, (C + C^T)/2, before the layer-group average)\n"
+          f"# Cell type: {symmetry['description']}\n"
           f"   {elastic_tensor[0,0]:>11.4f} {elastic_tensor[0,1]:>11.4f} {elastic_tensor[0,2]:>11.4f}\n"
           f"   {elastic_tensor[1,0]:>11.4f} {elastic_tensor[1,1]:>11.4f} {elastic_tensor[1,2]:>11.4f}\n"
           f"   {elastic_tensor[2,0]:>11.4f} {elastic_tensor[2,1]:>11.4f} {elastic_tensor[2,2]:>11.4f}\n"
@@ -858,12 +1073,7 @@ def obtain_elastic_tensor_stress(constants, crystal_system):
     if np.abs(elastic_tensor[2, 2]) < 1.:
         print("WARNING! C66 ≈ 0 — check that the C66 set is sheared.")
 
-    if crystal_system != 'oblique':
-        elastic_tensor[0, 2] = elastic_tensor[2, 0] = 0.
-        elastic_tensor[1, 2] = elastic_tensor[2, 1] = 0.
-        print(f"C16, C26 forced to 0 for {crystal_system} cell")
-
-    return elastic_tensor
+    return apply_symmetry(elastic_tensor, symmetry)
 
 
 def check_stability(elastic_tensor, lattice_matrix, area_vector, area):
@@ -997,7 +1207,7 @@ def write_mechanical_properties(properties, suffix=""):
             o.write(f" {dg:>6.2f}     {g:>12.8f}\n")
 
 
-def write_elastic_tensor(elastic_tensor, crystal_system, method, suffix=""):
+def write_elastic_tensor(elastic_tensor, symmetry, method, suffix=""):
     """Write the 2D elastic tensor to Elastic<suffix>.dat and print it to stdout.
 
     The tensor is written in Voigt notation as a 3×3 matrix with a descriptive
@@ -1007,17 +1217,18 @@ def write_elastic_tensor(elastic_tensor, crystal_system, method, suffix=""):
     Parameters
     ----------
     elastic_tensor : np.ndarray (3, 3) — 2D elastic tensor in N/m
-    crystal_system : str               — output of get_2d_lattice_type()
+    symmetry       : dict              — output of get_2d_symmetry()
     method         : str               — 'energy' or 'stress'
     suffix         : str               — filename suffix ('' or '_<method>')
     """
 
     C = elastic_tensor
     header = (f"# Elastic tensor (N/m) — {method}-strain\n"
-              f"# Cell type: {crystal_system}\n"
+              f"# Cell type: {symmetry['description']}\n"
               "#     C11         C12         C16\n"
               "#     C12         C22         C26\n"
               "#     C16         C26         C66\n\n")
+    C = np.where(np.abs(C) < 5e-5, 0., C)   # print 0.0000, not -0.0000, for components symmetry sets to zero
     rows = (f"   {C[0,0]:>11.4f} {C[0,1]:>11.4f} {C[0,2]:>11.4f}\n"
             f"   {C[1,0]:>11.4f} {C[1,1]:>11.4f} {C[1,2]:>11.4f}\n"
             f"   {C[2,0]:>11.4f} {C[2,1]:>11.4f} {C[2,2]:>11.4f}\n")
@@ -1028,24 +1239,24 @@ def write_elastic_tensor(elastic_tensor, crystal_system, method, suffix=""):
     print("\n" + header + rows)
 
 
-def compare_methods(tensors, crystal_system):
+def compare_methods(tensors, symmetry):
     """Print and write the elastic constants from both methods side by side.
 
     The relative difference is (stress − energy) / energy in percent. C16 and
-    C26 rows are included only for oblique lattices.
+    C26 rows are included only when the symmetry allows them.
 
     Parameters
     ----------
     tensors        : dict[str, np.ndarray (3, 3)] — elastic tensors keyed by 'energy' and 'stress'
-    crystal_system : str                          — output of get_2d_lattice_type()
+    symmetry       : dict                         — output of get_2d_symmetry()
     """
 
     components = [('C11', 0, 0), ('C22', 1, 1), ('C12', 0, 1), ('C66', 2, 2)]
-    if crystal_system == 'oblique':
+    if symmetry["coupled"]:
         components += [('C16', 0, 2), ('C26', 1, 2)]
 
     lines = ["# Comparison of elastic constants (N/m)",
-             f"# Cell type: {crystal_system}",
+             f"# Cell type: {symmetry['description']}",
              "#  Cij      energy-strain   stress-strain    diff(%)"]
     for name, i, j in components:
         energy = tensors['energy'][i, j]
@@ -1122,8 +1333,9 @@ def mode_pre(filepath):
     Reads the input structure, detects the 2D crystal system, prompts for the
     calculation method, and writes:
     - METHOD            : the selected method (energy, stress, or both)
-    - unstrain/POSCAR   : the reference (zero-strain) structure
-    - <strain_type>/strain<±δ>/POSCAR : one POSCAR per (strain_type, δ) combination
+    - unstrain/POSCAR   : the reference structure, which is also the zero-strain
+                          point of every strain set (run VASP there too)
+    - <strain_type>/strain<±δ>/POSCAR : one POSCAR per (strain_type, δ ≠ 0) combination
 
     The strain types are the union of those required by the selected methods.
     The strained lattice is generated by applying the deformation gradient
@@ -1136,14 +1348,15 @@ def mode_pre(filepath):
     """
 
     poscar = read_POSCAR(filepath)
-    crystal_system = get_2d_lattice_type(poscar["lattice_matrix"])
-    print(f"\nDetected cell type: {crystal_system}")
+    symmetry = get_2d_symmetry(poscar)
+    print(f"\nDetected cell type: {symmetry['description']}")
+    print(f"C16, C26 allowed by symmetry in this cell orientation: {'yes' if symmetry['coupled'] else 'no'}")
 
     methods = select_method()
     write_METHOD(methods)
 
     strain_types = list(dict.fromkeys(strain_type for method in methods
-                                      for strain_type in get_strain_types(crystal_system, method)))
+                                      for strain_type in get_strain_types(symmetry, method)))
     print(f"\nStrain types to compute: {strain_types}\n")
 
     mapping = mapping_elements(poscar["elements"], poscar["atom_counts"], poscar["positions_cartesian"],
@@ -1161,6 +1374,8 @@ def mode_pre(filepath):
     # Write strained structures
     for strain_type in strain_types:
         for strain in STRAIN_RANGE:
+            if np.abs(strain) < 1e-12:   # zero strain = unstrain/
+                continue
             strain_path = os.path.join(strain_type, f"strain{strain:+.3f}")
             os.makedirs(strain_path, exist_ok=True)
             strain_matrix = build_strain_matrix(strain_type, strain)
@@ -1170,7 +1385,8 @@ def mode_pre(filepath):
                          mapping["flags"], labels)
 
     print(f"Done. Strained POSCARs written for {len(strain_types)} strain types "
-          f"× {len(STRAIN_RANGE)} strain values.\n")
+          f"× {len(STRAIN_RANGE) - 1} non-zero strain values.")
+    print("REMIND! unstrain/ is the zero-strain point of every set; run VASP there with the same settings.\n")
 
 
 def mode_post():
@@ -1194,8 +1410,9 @@ def mode_post():
     unstrain_poscar = os.path.join('unstrain', 'POSCAR')
     poscar = read_POSCAR(unstrain_poscar)
 
-    crystal_system = get_2d_lattice_type(poscar["lattice_matrix"])
-    print(f"\nDetected cell type: {crystal_system}")
+    symmetry = get_2d_symmetry(poscar)
+    print(f"\nDetected cell type: {symmetry['description']}")
+    print(f"C16, C26 allowed by symmetry in this cell orientation: {'yes' if symmetry['coupled'] else 'no'}")
 
     methods = read_METHOD()
     if methods is None:
@@ -1207,7 +1424,7 @@ def mode_post():
     area = np.linalg.norm(area_vector)
     thickness = np.abs(poscar["lattice_matrix"][2] @ (area_vector / area))
 
-    outcars = collect_outcars(crystal_system, methods, STRAIN_RANGE)
+    outcars = collect_outcars(symmetry, methods, STRAIN_RANGE)
 
     tensors = {}
     for method in methods:
@@ -1215,18 +1432,18 @@ def mode_post():
         suffix = f"_{method}" if len(methods) == 2 else ""
         print(f"\n========== {method}-strain method ==========")
 
-        constants = collect_fitting_coef(method, crystal_system, outcars, STRAIN_RANGE, area, thickness)
+        constants = collect_fitting_coef(method, symmetry, outcars, STRAIN_RANGE, area, thickness)
 
         if method == 'energy':
-            elastic_tensor = obtain_elastic_tensor(constants, crystal_system)
+            elastic_tensor = obtain_elastic_tensor(constants, symmetry)
         else:
-            elastic_tensor = obtain_elastic_tensor_stress(constants, crystal_system)
+            elastic_tensor = obtain_elastic_tensor_stress(constants, symmetry)
 
         if elastic_tensor is None:
             print(f"WARNING! Elastic tensor could not be assembled for {method}-strain.")
             continue
 
-        write_elastic_tensor(elastic_tensor, crystal_system, method, suffix)
+        write_elastic_tensor(elastic_tensor, symmetry, method, suffix)
         tensors[method] = elastic_tensor
 
         # Mechanical stability check
@@ -1243,7 +1460,7 @@ def mode_post():
         print(f"Mechanical properties written to Young{suffix}.dat, Poisson{suffix}.dat, Shear{suffix}.dat.\n")
 
     if len(tensors) == 2:
-        compare_methods(tensors, crystal_system)
+        compare_methods(tensors, symmetry)
 
 
 def main():
