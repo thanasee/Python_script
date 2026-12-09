@@ -10,8 +10,8 @@ from ase import Atoms
 from ase.io import read
 
 
-def usage():
-    """Print usage information and exit."""
+def usage(code=0):
+    """Print usage information and exit with the given status."""
     print("""
 Usage: vaspVibration.py <POSCAR input> <input file> [scaling factor]
        vaspVibration.py <vaspout.h5> [scaling factor]
@@ -24,7 +24,7 @@ With vaspout.h5 the primitive cell is read from the file, so no POSCAR is needed
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(code)
 
 
 def parse_scale(text):
@@ -44,7 +44,7 @@ def parse_scale(text):
         return float(text)
     except ValueError:
         print(f"ERROR! Scaling factor '{text}' is not a number.")
-        usage()
+        usage(1)
 
 
 def read_structure(poscar_file):
