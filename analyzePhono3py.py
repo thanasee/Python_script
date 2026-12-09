@@ -1223,7 +1223,7 @@ def main():
         mode_kappa     = read_kappa(f, "mode_kappa",     threshold=1e-12, abs_value=True)
         kappa_RTA      = read_kappa(f, "kappa_RTA",      threshold=1e-12, abs_value=True)
         mode_kappa_RTA = read_kappa(f, "mode_kappa_RTA", threshold=1e-12, abs_value=True)
-        # --tt smm19/njc23/ibdb19
+        # --tt njc23/ibdb19
         kappa_intra       = read_kappa(f, "kappa_intra",       threshold=1e-12, abs_value=True)
         kappa_inter       = read_kappa(f, "kappa_inter",       threshold=1e-12, abs_value=True)
         kappa_intra_RTA   = read_kappa(f, "kappa_intra_RTA",   threshold=1e-12, abs_value=True)
@@ -1422,7 +1422,7 @@ def main():
         # tau_CRTA needs the particle-like RTA kappa, so pick it in this order:
         #   kappa_RTA                   (--lbte, with or without --tt)
         #   sum of mode_kappa           (--br; equals kappa_P_RTA for phono3py-wte)
-        #   kappa_intra                 (--br --tt njc23/ibdb19/smm19)
+        #   kappa_intra                 (--br --tt njc23/ibdb19)
         #   kappa                       (anything else)
         if kappa_RTA is not None:
             kappa_tau_ref = kappa_RTA
