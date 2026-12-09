@@ -275,7 +275,7 @@ def check_elements(elements):
         while True:
             sort_elements = input("Enter the desired element order (separate by space): ").split()
             if len(sort_elements) == 0:
-                print("Warning! Empty input — using default unique element order.")
+                print("WARNING! Empty input — using default unique element order.")
                 return unique_elements.copy()
             if (len(sort_elements) == len(unique_elements) and
                     set(sort_elements) == set(unique_elements)):
@@ -591,7 +591,7 @@ Side of substrate to place adsorbent
         elif option == '2':
             return -1
         else:
-            print("ERROR!! Choose again")
+            print("ERROR! Choose again")
 
 
 def get_vdw_radius(element):
@@ -696,7 +696,7 @@ Method of reference height of substrate
                 z_substrate = np.mean(positions_substrate[:, 2])
                 break
             else:
-                print("ERROR!! Choose again")
+                print("ERROR! Choose again")
 
         # Reference atom of adsorbent in z
         reference_adsorbent = np.zeros(3)
@@ -749,7 +749,7 @@ Choices of selecting the drop point of adsorbent
                     reference_adsorbent[:2] = positions_adsorbent[select_adsorbent][:2]
                     break
                 else:
-                    print("ERROR!! Choose again")
+                    print("ERROR! Choose again")
 
         # Choose target xy site on substrate
         print(f"""
@@ -775,7 +775,7 @@ Choices of positioning adsorbent for adsorbent {n+1:>2}
                 target = input_direct(lattice_matrix_substrate)
                 break
             else:
-                print("ERROR!! Choose again")
+                print("ERROR! Choose again")
 
         distance[:2] = target[:2] - reference_adsorbent[:2]
         new_positions_adsorbent.append(positions_adsorbent + distance)
@@ -909,7 +909,7 @@ Choices of define initial adsorption site of target {t+1:>2}
                 target_initial = input_direct(lattice_matrix_substrate)
                 break
             else:
-                print("ERROR!! Choose again")
+                print("ERROR! Choose again")
 
         # Compute initial displacement direction, by minimum image across the a/b edges
         xy_distance = target_initial[:2] - target_center[:2]
