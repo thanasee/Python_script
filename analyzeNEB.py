@@ -556,17 +556,22 @@ def _inter_image_distance(poscar_i, poscar_j):
     return float(np.sqrt(np.sum(cart_delta ** 2)))
 
 
-def _endpoint_tangent_force(poscar_self, poscar_neighbor, outcar):
+def _endpoint_tangent_force(poscar_self, poscar_neighbor, outcar, last=False):
     """Compute the tangent-projected force for an NEB endpoint image.
 
-    Projects the total DFT force onto the unit tangent vector pointing from
-    poscar_self toward poscar_neighbor (into the chain), as in nebforces.pl.
+    Projects the total DFT force onto the unit tangent along the path
+    direction (from image 00 toward the last image), as in nebforces.pl, so
+    the sign matches the NEB projections of the interior images and the
+    spline relation dE/dR = -F holds at both ends. For the first image the
+    tangent points from poscar_self toward poscar_neighbor; for the last
+    image (last=True) it points from poscar_neighbor toward poscar_self.
 
     Parameters
     ----------
     poscar_self     : dict — endpoint image (read_POSCAR)
     poscar_neighbor : dict — adjacent image  (read_POSCAR)
     outcar          : str  — OUTCAR of the endpoint image
+    last            : bool — True for the last image of the chain
 
     Returns
     -------
@@ -583,6 +588,8 @@ def _endpoint_tangent_force(poscar_self, poscar_neighbor, outcar):
     if norm < 1e-10:
         return 0.0
     tangent /= norm
+    if last:
+        tangent = -tangent   # path direction: previous image -> last image
     return float(np.dot(forces.ravel(), tangent))
 
 
@@ -629,10 +636,17 @@ def compute_barrier(directories, ssneb=False):
             dist = 0.0
         elif ssneb:
             # SSNEB: read pre-computed distance from OUTCAR tag
-            line = _last_match(outcar, 'NEBCELL: distance')
-            parts = line.split()
             # non-final images: field at index -3; final image: reuse previous dist
-            dist = float(parts[-3]) if i < len(directories) - 1 else records[-1]['_dist']
+            if i < len(directories) - 1:
+                line = _last_match(outcar, 'NEBCELL: distance')
+                try:
+                    dist = float(line.split()[-3])
+                except (IndexError, ValueError):
+                    print(f"ERROR! No readable 'NEBCELL: distance' line in {outcar} "
+                          "(SSNEB run not finished or OUTCAR cut off).")
+                    exit(1)
+            else:
+                dist = records[-1]['_dist']
         else:
             p_i   = read_POSCAR(_poscar_path(directories[i]))
             p_im1 = read_POSCAR(_poscar_path(directories[i - 1]))
@@ -643,7 +657,10 @@ def compute_barrier(directories, ssneb=False):
         # --- tangent force ---
         if ssneb:
             line  = _last_match(outcar, 'NEBCELL: projections')
-            force = float(line.split()[-1]) if line else 0.0
+            try:
+                force = float(line.split()[-1]) if line else 0.0
+            except ValueError:
+                force = 0.0
         else:
             line  = _last_match(outcar, 'NEB: projections')
             force = float(line.split()[-1]) if line else 0.0
@@ -656,7 +673,7 @@ def compute_barrier(directories, ssneb=False):
             elif i == len(directories) - 1:
                 p_self  = read_POSCAR(_poscar_path(directories[-1]))
                 p_neigh = read_POSCAR(_poscar_path(directories[-2]))
-                force   = _endpoint_tangent_force(p_self, p_neigh, outcar)
+                force   = _endpoint_tangent_force(p_self, p_neigh, outcar, last=True)
 
         records.append({
             'index':    i,
@@ -748,14 +765,17 @@ def compute_spline(input_file, output_spline, output_exts, nj=20):
         disc = c[i]**2 - 3 * b[i] * d[i]
         if disc < 0:
             continue
+        # Numerically stable roots of 3*d*f^2 + 2*c*f + b = 0: an interval that is
+        # nearly quadratic has d ~ 1e-17 from rounding, where (-c ± sq) / (3d)
+        # loses all precision. With q = -(c + sign(c)*sq) the roots are q/(3d)
+        # and b/q; the second tends to -b/(2c) as d -> 0.
         candidates = []
-        if d[i] == 0 and c[i] != 0:
-            # quadratic: b + 2*c*f = 0 → f = -b / (2*c)
-            candidates.append(-b[i] / (2 * c[i]))
-        elif d[i] != 0:
-            sq = np.sqrt(disc)
-            candidates.append((-c[i] + sq) / (3 * d[i]))
-            candidates.append((-c[i] - sq) / (3 * d[i]))
+        sq = np.sqrt(disc)
+        q = -(c[i] + np.copysign(sq, c[i]))
+        if d[i] != 0:
+            candidates.append(q / (3 * d[i]))
+        if q != 0:
+            candidates.append(b[i] / q)
         for f in candidates:
             if 0.0 <= f <= 1.0:
                 extrema[i + f] = d[i]*f**3 + c[i]*f**2 + b[i]*f + a[i]
