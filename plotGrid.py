@@ -102,13 +102,13 @@ def validate_grids(X, Y, CHGLAVG, atol=2e-4):
 
     x_dev = np.max(np.abs(X - X[0:1, :]))
     if x_dev > atol:
-        print(f"Warning: X.grd is not constant along rows (max deviation "
+        print(f"WARNING! X.grd is not constant along rows (max deviation "
               f"{x_dev:.6f} > atol={atol}); grid may be sheared "
               f"(non-orthogonal cell) or mismatched. Continuing anyway.")
 
     y_dev = np.max(np.abs(Y - Y[:, 0:1]))
     if y_dev > atol:
-        print(f"Warning: Y.grd is not constant along columns (max deviation "
+        print(f"WARNING! Y.grd is not constant along columns (max deviation "
               f"{y_dev:.6f} > atol={atol}); grid may be sheared "
               f"(non-orthogonal cell) or mismatched. Continuing anyway.")
 
