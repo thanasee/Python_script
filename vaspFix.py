@@ -252,7 +252,7 @@ def check_elements(elements):
         while True:
             sort_elements = input("Enter the desired element order (separate by space): ").split()
             if len(sort_elements) == 0:
-                print("Warning! Empty input — using default unique element order.")
+                print("WARNING! Empty input — using default unique element order.")
                 return unique_elements.copy()
             if (len(sort_elements) == len(unique_elements) and
                     set(sort_elements) == set(unique_elements)):
@@ -808,7 +808,7 @@ Choices of fixing atoms method
             flags = select_file(total_atoms, labels, order)
             return flags
         else:
-            print("ERROR!! Must choose fixing atoms method")
+            print("ERROR! Must choose fixing atoms method")
 
     fix_coordinates = select_direction(is_direct)
 
