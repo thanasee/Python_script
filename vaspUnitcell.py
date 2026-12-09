@@ -13,9 +13,11 @@ def usage():
     print("""
 Usage: vaspUnitcell.py <input> <output>
 
-This script finds the spglib standard primitive cell of a structure and writes
-it as a VASP5 POSCAR with a along x and b in the xy plane, keeping the input
-atomic positions.
+This script toggles the unit cell of a structure:
+a primitive cell is written as the conventional cell (rectangular or square
+for 2D and hexagonal lattices), and a conventional cell or supercell is written
+as the spglib standard primitive cell. The output is a VASP5 POSCAR with a
+along x and b in the xy plane, keeping the input atomic positions.
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
@@ -353,54 +355,33 @@ def mapping_elements(elements, atom_counts, positions_cartesian, positions_direc
             "flags":              new_flags if selective_dynamics else None}
 
 
-def find_primitive(lattice_matrix, positions_direct, species, symprec=1e-5):
-    """Find the integer-exact transformation to the spglib standard primitive cell.
+def exact_transform(lattice_matrix, target_lattice, ratio):
+    """Express a target lattice as M @ lattice_matrix with M snapped to exact fractions.
 
-    The standard primitive lattice from spglib is rotated back to the input
-    frame and expressed as M @ lattice_matrix, with M snapped to exact
-    fractions so the primitive vectors are built from the input lattice
-    without numerical noise. A primitive vector parallel to an input vector
-    is put back in that slot (keeps the vacuum axis of a 2D cell), and the
-    cell is kept right-handed.
+    A target vector parallel to an input vector is put back in that slot
+    (keeps the vacuum axis of a 2D cell), and the cell is kept right-handed.
 
     Parameters
     ----------
-    lattice_matrix   : np.ndarray (3, 3) — input lattice vectors in Å (rows)
-    positions_direct : np.ndarray (N, 3) — input fractional coordinates
-    species          : list[str]         — per-atom element symbols
-    symprec          : float             — spglib symmetry tolerance in Å
+    lattice_matrix : np.ndarray (3, 3) — input lattice vectors in Å (rows)
+    target_lattice : np.ndarray (3, 3) — target lattice vectors in the input frame (rows)
+    ratio          : float             — expected |det M| (target atoms / input atoms)
 
     Returns
     -------
-    dict with keys:
-        transform     : np.ndarray (3, 3) — M, primitive = M @ lattice_matrix
-        mapping       : np.ndarray (N,)   — primitive-atom index of each input atom
-        international : str               — space-group symbol
-        number        : int               — space-group number
+    transform : np.ndarray (3, 3) — M, target = M @ lattice_matrix
     """
 
-    numbers = [_ELEMENT_SYMBOLS.index(s) + 1 for s in species]
-    cell = (lattice_matrix, positions_direct, numbers)
-    dataset = spglib.get_symmetry_dataset(cell, symprec=symprec)
-    primitive = spglib.standardize_cell(cell, to_primitive=True, no_idealize=False, symprec=symprec)
-    if dataset is None or primitive is None:
-        print(f"ERROR! spglib could not find the symmetry (SYMPREC = {symprec}).")
-        exit(1)
-    get = lambda key: getattr(dataset, key) if hasattr(dataset, key) else dataset[key]
-
-    # Standard primitive lattice (rotated, idealized) -> input frame -> M
-    primitive_lattice = primitive[0] @ get("std_rotation_matrix")
-    raw_transform = primitive_lattice @ np.linalg.inv(lattice_matrix)
+    raw_transform = target_lattice @ np.linalg.inv(lattice_matrix)
     transform = np.array([[float(Fraction(x).limit_denominator(12)) for x in row]
                           for row in raw_transform])
-    n_primitive = len(primitive[2])
     if (np.abs(transform - raw_transform).max() > 1e-3 or
-            not np.isclose(abs(np.linalg.det(transform)) * len(species), n_primitive)):
-        print("ERROR! Cannot build an exact transformation to the primitive cell. "
+            not np.isclose(abs(np.linalg.det(transform)), ratio)):
+        print("ERROR! Cannot build an exact transformation to the unit cell. "
               "Check SYMPREC or the input structure.")
         exit(1)
 
-    # Put primitive vectors parallel to an input vector back in the same slot
+    # Put target vectors parallel to an input vector back in the same slot
     order, fixed = [None] * 3, []
     for i, row in enumerate(transform):
         k = np.flatnonzero(row)
@@ -422,39 +403,87 @@ def find_primitive(lattice_matrix, positions_direct, species, symprec=1e-5):
         else:
             transform *= -1
 
-    return {"transform":     transform,
+    return transform
+
+
+def find_unitcell(lattice_matrix, positions_direct, species, symprec=1e-5):
+    """Find the exact transformations to the primitive and conventional cells.
+
+    The primitive cell is the spglib standard primitive cell. The conventional
+    cell is the spglib standard conventional cell, except for hexagonal and
+    trigonal lattices, whose hexagonal cell is made rectangular (a, a + 2b, c).
+    Both are rotated back to the input frame and passed to exact_transform().
+
+    Parameters
+    ----------
+    lattice_matrix   : np.ndarray (3, 3) — input lattice vectors in Å (rows)
+    positions_direct : np.ndarray (N, 3) — input fractional coordinates
+    species          : list[str]         — per-atom element symbols
+    symprec          : float             — spglib symmetry tolerance in Å
+
+    Returns
+    -------
+    dict with keys:
+        primitive     : np.ndarray (3, 3) — M, primitive = M @ lattice_matrix
+        conventional  : np.ndarray (3, 3) — M, conventional = M @ lattice_matrix
+        mapping       : np.ndarray (N,)   — primitive-atom index of each input atom
+        international : str               — space-group symbol
+        number        : int               — space-group number
+    """
+
+    numbers = [_ELEMENT_SYMBOLS.index(s) + 1 for s in species]
+    cell = (lattice_matrix, positions_direct, numbers)
+    dataset = spglib.get_symmetry_dataset(cell, symprec=symprec)
+    primitive = spglib.standardize_cell(cell, to_primitive=True, no_idealize=False, symprec=symprec)
+    if dataset is None or primitive is None:
+        print(f"ERROR! spglib could not find the symmetry (SYMPREC = {symprec}).")
+        exit(1)
+    get = lambda key: getattr(dataset, key) if hasattr(dataset, key) else dataset[key]
+
+    # Standard cells (rotated, idealized) -> input frame; hexagonal -> rectangular
+    rotation = get("std_rotation_matrix")
+    conventional_lattice = np.array(get("std_lattice"))
+    n_conventional = len(get("std_types"))
+    if 143 <= get("number") <= 194:
+        conventional_lattice = np.array([[1, 0, 0], [1, 2, 0], [0, 0, 1]]) @ conventional_lattice
+        n_conventional *= 2
+
+    return {"primitive":     exact_transform(lattice_matrix, primitive[0] @ rotation,
+                                             len(primitive[2]) / len(species)),
+            "conventional":  exact_transform(lattice_matrix, conventional_lattice @ rotation,
+                                             n_conventional / len(species)),
             "mapping":       np.array(get("mapping_to_primitive")),
             "international": get("international"),
             "number":        get("number")}
 
 
 def build_lattice(lattice_matrix, transform):
-    """Build the primitive lattice from the input vectors and align a along x, b in the xy plane.
+    """Build the new lattice from the input vectors and align a along x, b in the xy plane.
 
-    The lattice is M @ lattice_matrix with the exact M from find_primitive(),
+    The lattice is M @ lattice_matrix with the exact M from find_unitcell(),
     rotated (QR decomposition) so that a is along x and b lies in the xy plane.
     Components below 1e-10 Å are set to zero.
 
     Parameters
     ----------
     lattice_matrix : np.ndarray (3, 3) — input lattice vectors in Å (rows)
-    transform      : np.ndarray (3, 3) — M, primitive = M @ lattice_matrix
+    transform      : np.ndarray (3, 3) — M, new = M @ lattice_matrix
 
     Returns
     -------
-    primitive_lattice : np.ndarray (3, 3) — primitive lattice vectors in Å (rows)
+    new_lattice : np.ndarray (3, 3) — new lattice vectors in Å (rows)
     """
 
-    primitive_lattice = transform @ lattice_matrix
-    q, r = np.linalg.qr(primitive_lattice.T)
-    primitive_lattice = (np.diag(np.sign(np.diag(r))) @ r).T
-    primitive_lattice[np.abs(primitive_lattice) < 1e-10] = 0.0
-    primitive_lattice += 0.0
+    new_lattice = transform @ lattice_matrix
+    q, r = np.linalg.qr(new_lattice.T)
+    new_lattice = (np.diag(np.sign(np.diag(r))) @ r).T
+    new_lattice[np.abs(new_lattice) < 1e-10] = 0.0
+    new_lattice += 0.0
 
-    return primitive_lattice
+    return new_lattice
 
 
-def reduce_atoms(mapping, primitive, primitive_lattice, selective_dynamics):
+def reduce_atoms(mapping, unitcell, new_lattice, selective_dynamics):
     """Keep one input atom per primitive atom and express it in the primitive cell.
 
     The first atom (in input order) of each group of translation-equivalent
@@ -464,8 +493,8 @@ def reduce_atoms(mapping, primitive, primitive_lattice, selective_dynamics):
     Parameters
     ----------
     mapping            : dict              — output of mapping_elements()
-    primitive          : dict              — output of find_primitive()
-    primitive_lattice  : np.ndarray (3, 3) — primitive lattice vectors in Å (rows)
+    unitcell           : dict              — output of find_unitcell()
+    new_lattice        : np.ndarray (3, 3) — primitive lattice vectors in Å (rows)
     selective_dynamics : bool              — whether Selective Dynamics is used
 
     Returns
@@ -479,28 +508,86 @@ def reduce_atoms(mapping, primitive, primitive_lattice, selective_dynamics):
         flags               : np.ndarray or None
     """
 
-    inverse = np.rint(np.linalg.inv(primitive["transform"]))
+    inverse = np.rint(np.linalg.inv(unitcell["primitive"]))
     positions_direct = (mapping["positions_direct"] @ inverse) % 1.0
     positions_direct[(positions_direct < 1e-10) | (positions_direct > 1.0 - 1e-10)] = 0.0
     positions_direct += 0.0
-    keep = [np.flatnonzero(primitive["mapping"] == i)[0]
-            for i in dict.fromkeys(primitive["mapping"])]
+    keep = [np.flatnonzero(unitcell["mapping"] == i)[0]
+            for i in dict.fromkeys(unitcell["mapping"])]
     keep.sort()
 
     flags = None
     if selective_dynamics:
-        for i in dict.fromkeys(primitive["mapping"]):
-            group = mapping["flags"][primitive["mapping"] == i]
+        for i in dict.fromkeys(unitcell["mapping"]):
+            group = mapping["flags"][unitcell["mapping"] == i]
             if not (group == group[0]).all():
                 print(f"WARNING! Equivalent atoms have different Selective Dynamics flags; "
-                      f"those of atom No. {np.flatnonzero(primitive['mapping'] == i)[0] + 1} are kept.")
+                      f"those of atom No. {np.flatnonzero(unitcell['mapping'] == i)[0] + 1} are kept.")
         flags = mapping["flags"][keep]
 
     species = [mapping["species"][i] for i in keep]
     elements = [e for e in mapping["elements"] if e in species]
     atom_counts = [species.count(e) for e in elements]
     positions_direct = positions_direct[keep]
-    positions_cartesian = positions_direct @ primitive_lattice
+    positions_cartesian = positions_direct @ new_lattice
+
+    return {"elements":            elements,
+            "atom_counts":         atom_counts,
+            "positions_cartesian": positions_cartesian,
+            "positions_direct":    positions_direct,
+            "species":             species,
+            "flags":               flags}
+
+
+def expand_atoms(mapping, unitcell, new_lattice, selective_dynamics):
+    """Replicate the primitive input atoms into the conventional cell.
+
+    Every input atom is repeated over the lattice translations inside the
+    conventional cell (integer M, as in vaspSupercell.py) and transformed by
+    M^-1. Fractional coordinates within 1e-10 of 0 or 1 are set to zero.
+
+    Parameters
+    ----------
+    mapping            : dict              — output of mapping_elements()
+    unitcell           : dict              — output of find_unitcell()
+    new_lattice        : np.ndarray (3, 3) — conventional lattice vectors in Å (rows)
+    selective_dynamics : bool              — whether Selective Dynamics is used
+
+    Returns
+    -------
+    dict with keys:
+        elements            : list[str]
+        atom_counts         : list[int]
+        positions_cartesian : np.ndarray (n, 3)
+        positions_direct    : np.ndarray (n, 3)
+        species             : list[str]
+        flags               : np.ndarray or None
+    """
+
+    transform = np.rint(unitcell["conventional"]).astype(int)
+    replicas = int(round(abs(np.linalg.det(transform))))
+
+    # Lattice translations inside the conventional cell (bounded by its 8 corners)
+    corners = np.array([[i, j, k] for i in range(2) for j in range(2) for k in range(2)]) @ transform
+    ranges = [range(lo, hi + 1) for lo, hi in zip(corners.min(axis=0), corners.max(axis=0))]
+    points = np.array([[i, j, k] for i in ranges[0] for j in ranges[1] for k in ranges[2]])
+    adj = np.rint(np.linalg.inv(transform) * replicas).astype(int)
+    frac_points = points @ adj
+    grid = points[np.all((frac_points >= 0) & (frac_points < replicas), axis=1)]
+
+    inverse = np.linalg.inv(transform)
+    positions_direct = ((mapping["positions_direct"][:, np.newaxis, :] + grid[np.newaxis, :, :])
+                        @ inverse).reshape(-1, 3) % 1.0
+    positions_direct[(positions_direct < 1e-10) | (positions_direct > 1.0 - 1e-10)] = 0.0
+    positions_direct += 0.0
+
+    species = np.repeat(mapping["species"], len(grid)).tolist()
+    flags = None
+    if selective_dynamics:
+        flags = np.repeat(mapping["flags"], len(grid), axis=0)
+    elements = list(mapping["elements"])
+    atom_counts = [count * len(grid) for count in mapping["atom_counts"]]
+    positions_cartesian = positions_direct @ new_lattice
 
     return {"elements":            elements,
             "atom_counts":         atom_counts,
@@ -557,7 +644,7 @@ def write_POSCAR(filepath, lattice_matrix, elements, atom_counts, positions_cart
     """
 
     with open(filepath, 'w') as o:
-        o.write("Generated by vaspPrimitive.py\n")
+        o.write("Generated by vaspUnitcell.py\n")
         o.write(f"   {1.0:.14f}\n")
         for lattice in lattice_matrix:
             o.write(f"   {lattice[0]:20.16f}  {lattice[1]:20.16f}  {lattice[2]:20.16f}\n")
@@ -575,7 +662,7 @@ def write_POSCAR(filepath, lattice_matrix, elements, atom_counts, positions_cart
 
 
 def main():
-    """Parses command-line arguments and writes the primitive-cell POSCAR.
+    """Parses command-line arguments and writes the toggled unit-cell POSCAR.
     """
     if '-h' in argv or '--help' in argv or len(argv) != 3:
         usage()
@@ -584,17 +671,31 @@ def main():
     mapping = mapping_elements(unformat["elements"], unformat["atom_counts"], unformat["positions_cartesian"],
                                unformat["positions_direct"], unformat["species"], unformat["selective_dynamics"],
                                unformat["flags"])
-    primitive = find_primitive(unformat["lattice_matrix"], mapping["positions_direct"], mapping["species"])
-    if np.isclose(abs(np.linalg.det(primitive["transform"])), 1.0):
-        print("REMIND! The input is already primitive; it is rewritten in the standard setting.")
-    primitive_lattice = build_lattice(unformat["lattice_matrix"], primitive["transform"])
-    reduced = reduce_atoms(mapping, primitive, primitive_lattice, unformat["selective_dynamics"])
-    print(f"Space group: {primitive['international']} ({primitive['number']}); "
-          f"{len(mapping['species'])} -> {len(reduced['species'])} atoms.")
-    labels = define_labels(reduced["elements"], reduced["atom_counts"])
-    write_POSCAR(argv[2], primitive_lattice, reduced["elements"], reduced["atom_counts"],
-                 reduced["positions_cartesian"], reduced["positions_direct"], unformat["selective_dynamics"],
-                 reduced["flags"], labels)
+    unitcell = find_unitcell(unformat["lattice_matrix"], mapping["positions_direct"], mapping["species"])
+    is_primitive = np.isclose(abs(np.linalg.det(unitcell["primitive"])), 1.0)
+    is_conventional = np.isclose(abs(np.linalg.det(unitcell["conventional"])), 1.0)
+    source = "primitive" if is_primitive else "conventional" if is_conventional else "non-primitive"
+    target = "conventional" if is_primitive else "primitive"
+
+    new_lattice = build_lattice(unformat["lattice_matrix"], unitcell[target])
+    if is_primitive:
+        new = expand_atoms(mapping, unitcell, new_lattice, unformat["selective_dynamics"])
+    else:
+        new = reduce_atoms(mapping, unitcell, new_lattice, unformat["selective_dynamics"])
+
+    print(f"\nSpace group: {unitcell['international']} ({unitcell['number']})")
+    print(f"Detected {source} cell ({len(mapping['species'])} atoms) -> "
+          f"Converting to {target} cell ({len(new['species'])} atoms).\n")
+    if is_primitive and is_conventional:
+        print("REMIND! The primitive and conventional cells are the same; "
+              "the input is rewritten in the standard setting.")
+    if target == "conventional" and len(new["species"]) > 50:
+        print(f"WARNING! The conventional cell is large ({len(new['species'])} atoms > 50).")
+
+    labels = define_labels(new["elements"], new["atom_counts"])
+    write_POSCAR(argv[2], new_lattice, new["elements"], new["atom_counts"],
+                 new["positions_cartesian"], new["positions_direct"], unformat["selective_dynamics"],
+                 new["flags"], labels)
 
 
 if __name__ == "__main__":
