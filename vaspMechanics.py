@@ -750,7 +750,7 @@ def main():
             run_3d(structure, elastic_coef)
             break
         else:
-            print("Warning! Wrong input")
+            print("WARNING! Wrong input")
 
 
 if __name__ == '__main__':
