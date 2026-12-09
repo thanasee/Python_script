@@ -447,12 +447,12 @@ Enter expansion matrix (separate by space):"""
             rows = [line.split('#')[0].split() for line in f.readlines()[1:]]
         initial_expansion = [row for row in rows if row]
         if len(initial_expansion) != 3 or any(len(row) != 3 for row in initial_expansion):
-            print("Invalid TRANSMAT.in: must contain 9 components (3 per row).")
+            print("WARNING! Invalid TRANSMAT.in: must contain 9 components (3 per row).")
         else:
             try:
                 expansion_matrix = np.array([[int(x) for x in row] for row in initial_expansion])
             except ValueError:
-                print("Invalid TRANSMAT.in: components must be integer numbers.")
+                print("WARNING! Invalid TRANSMAT.in: components must be integer numbers.")
 
     prompted = False
 
