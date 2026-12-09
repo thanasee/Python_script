@@ -859,7 +859,13 @@ Choices of defect types:
         defect_type = input("Enter Choice: ")
         if defect_type == '1':
             print("\nVacancy: select atom(s) to remove")
-            selected_atoms = select_index(total_atoms, species)
+            # At least one atom must remain, so a selection of every atom
+            # ('all', all element symbols, or a full range) is asked again
+            while True:
+                selected_atoms = select_index(total_atoms, species)
+                if len(selected_atoms) < total_atoms:
+                    break
+                print("ERROR! Cannot remove all atoms. At least one atom must remain. TRY AGAIN!")
             result = apply_vacancy(positions_cartesian, positions_direct, species, selective_dynamics, flags, selected_atoms)
             break
 
