@@ -54,63 +54,90 @@ def read_grd(filepath):
         The parsed 2D array.
     """
     if not os.path.isfile(filepath):
-        raise FileNotFoundError(f"Input file not found: {filepath}")
+        print(f"ERROR!\nFile: {filepath} does not exist.")
+        exit(1)
 
-    grid = np.loadtxt(filepath)
+    try:
+        grid = np.loadtxt(filepath)
+    except ValueError as err:
+        print(f"ERROR! {filepath} could not be read as a grid of numbers ({err}).")
+        exit(1)
 
     if grid.ndim != 2:
-        raise ValueError(f"{filepath} did not parse as a 2D grid "
-                          f"(got shape {grid.shape}).")
+        print(f"ERROR! {filepath} did not parse as a 2D grid (got shape {grid.shape}).")
+        exit(1)
 
     return grid
 
 
+def _affine_residual(grid):
+    """Largest deviation of a coordinate grid from an evenly spaced (affine) grid.
+
+    An evenly spaced grid from any cell, orthogonal or not, satisfies
+    grid[i, j] = grid[0, 0] + i * step_row + j * step_col exactly.
+
+    Parameters
+    ----------
+    grid : numpy.ndarray, shape (n_rows, n_cols)
+        X or Y coordinate grid.
+
+    Returns
+    -------
+    residual : float
+        Maximum |grid - affine fit|.
+    step_row : float
+        Mean change from one row to the next.
+    step_col : float
+        Mean change from one column to the next.
+    """
+    n_rows, n_cols = grid.shape
+    step_row = np.mean(np.diff(grid, axis=0)) if n_rows > 1 else 0.0
+    step_col = np.mean(np.diff(grid, axis=1)) if n_cols > 1 else 0.0
+    i, j = np.indices(grid.shape)
+    fit = grid[0, 0] + i * step_row + j * step_col
+    return np.max(np.abs(grid - fit)), step_row, step_col
+
+
 def validate_grids(X, Y, CHGLAVG, atol=2e-4):
     """
-    Check that X, Y, CHGLAVG grids share the same shape, and warn if X, Y
-    do not form a regular (axis-aligned) mesh, i.e. X varies only along
-    columns and Y varies only along rows.
+    Check that X, Y, CHGLAVG grids share the same shape, and that X, Y form
+    an evenly spaced grid.
 
     The shape check is a hard requirement: write_origin_column zips the
     three flattened arrays together, so a shape mismatch would silently
     truncate to the shortest array rather than error.
 
-    The axis-alignment check is informational only. It matters only if
-    a rectilinear-grid consumer (e.g. an Origin matrix export) is added
-    back later; contourf and the plain XYZ column writer both handle a
-    non-rectilinear grid correctly. The tolerance defaults to 2e-4, twice
-    the last-digit resolution of VASPKIT's 4-decimal-place .grd output,
-    so harmless rounding noise doesn't trigger a warning; a genuinely
-    sheared (non-orthogonal) grid deviates by amounts tracking the cell
-    size, several orders of magnitude larger than this.
+    The spacing check is informational. A grid from a non-orthogonal cell
+    (e.g. hexagonal) is sheared, so X also changes down a column; it is still
+    evenly spaced, contourf and the XYZ column writer handle it, and only a
+    REMIND is printed. A WARNING is printed only if X or Y is not evenly
+    spaced, which points to mismatched or damaged files. The tolerance
+    defaults to 2e-4, twice the last-digit resolution of VASPKIT's
+    4-decimal-place .grd output, so rounding noise is ignored.
 
     Parameters
     ----------
     X, Y, CHGLAVG : numpy.ndarray, shape (n_rows, n_cols)
         Coordinate and value grids read from X.grd, Y.grd, CHGLAVG.grd.
     atol : float, optional
-        Absolute tolerance for the axis-alignment warning (default 2e-4).
-
-    Raises
-    ------
-    ValueError
-        If shapes mismatch.
+        Absolute tolerance for the spacing check (default 2e-4).
     """
     if not (X.shape == Y.shape == CHGLAVG.shape):
-        raise ValueError(f"Shape mismatch: X{X.shape}, Y{Y.shape}, CHGLAVG{CHGLAVG.shape} "
-                          f"must all be identical.")
+        print(f"ERROR! Shape mismatch: X{X.shape}, Y{Y.shape}, CHGLAVG{CHGLAVG.shape} "
+              f"must all be identical.")
+        exit(1)
 
-    x_dev = np.max(np.abs(X - X[0:1, :]))
-    if x_dev > atol:
-        print(f"WARNING! X.grd is not constant along rows (max deviation "
-              f"{x_dev:.6f} > atol={atol}); grid may be sheared "
-              f"(non-orthogonal cell) or mismatched. Continuing anyway.")
+    x_res, x_step_row, _ = _affine_residual(X)
+    y_res, _, y_step_col = _affine_residual(Y)
 
-    y_dev = np.max(np.abs(Y - Y[:, 0:1]))
-    if y_dev > atol:
-        print(f"WARNING! Y.grd is not constant along columns (max deviation "
-              f"{y_dev:.6f} > atol={atol}); grid may be sheared "
-              f"(non-orthogonal cell) or mismatched. Continuing anyway.")
+    for name, res in (("X.grd", x_res), ("Y.grd", y_res)):
+        if res > atol:
+            print(f"WARNING! {name} is not an evenly spaced grid (max deviation "
+                  f"{res:.6f} > atol={atol}); the files may be mismatched. Continuing anyway.")
+
+    if x_res <= atol and y_res <= atol and (abs(x_step_row) > atol or abs(y_step_col) > atol):
+        print("REMIND! The grid is sheared (non-orthogonal cell); the plot is drawn "
+              "on the true parallelogram.")
 
 
 def prompt_axis_labels():
@@ -129,13 +156,13 @@ def prompt_axis_labels():
 
     x_axis = input("Enter axis identifier for the plot's X-axis (X/Y/Z): ").strip().upper()
     while x_axis not in valid:
-        x_axis = input("Invalid entry, must be X, Y, or Z. Enter axis identifier "
-                        "for the plot's X-axis (X/Y/Z): ").strip().upper()
+        print("ERROR! Invalid entry, must be X, Y, or Z.")
+        x_axis = input("Enter axis identifier for the plot's X-axis (X/Y/Z): ").strip().upper()
 
     y_axis = input("Enter axis identifier for the plot's Y-axis (X/Y/Z): ").strip().upper()
     while y_axis not in valid:
-        y_axis = input("Invalid entry, must be X, Y, or Z. Enter axis identifier "
-                        "for the plot's Y-axis (X/Y/Z): ").strip().upper()
+        print("ERROR! Invalid entry, must be X, Y, or Z.")
+        y_axis = input("Enter axis identifier for the plot's Y-axis (X/Y/Z): ").strip().upper()
 
     x_label = rf"{x_axis} ($\mathrm{{\AA}}$)"
     y_label = rf"{y_axis} ($\mathrm{{\AA}}$)"
@@ -223,7 +250,8 @@ def write_origin_column(X, Y, CHGLAVG, output_path):
     with open(output_path, 'w') as f:
         f.write("X               Y               CHGLAVG\n")
         for x, y, chglavg in zip(X.ravel(), Y.ravel(), CHGLAVG.ravel()):
-            f.write(f"{x:.6f}        {y:.6f}        {chglavg:.6f}\n")
+            # Scientific format keeps small values (vacuum, PARCHG) that %.6f would round to 0
+            f.write(f"{x:.6f}        {y:.6f}        {chglavg:.8e}\n")
 
 
 def main():
@@ -252,7 +280,7 @@ def main():
     write_origin_column(X, Y, CHGLAVG, xy_CHGLAVG_path)
 
     print(f"Grid shape: {CHGLAVG.shape[0]} x {CHGLAVG.shape[1]}")
-    print(f"CHGLAVG range: {CHGLAVG.min():.4f} to {CHGLAVG.max():.4f}")
+    print(f"CHGLAVG range: {np.nanmin(CHGLAVG):.4e} to {np.nanmax(CHGLAVG):.4e}")
     # print(f"Wrote {png_path}, {matrix_path}, {xy_CHGLAVG_path}")
     print(f"Wrote {png_path}, {xy_CHGLAVG_path}")
 
