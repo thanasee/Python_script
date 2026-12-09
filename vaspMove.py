@@ -251,7 +251,7 @@ def check_elements(elements):
         while True:
             sort_elements = input("Enter the desired element order (separate by space): ").split()
             if len(sort_elements) == 0:
-                print("Warning! Empty input — using default unique element order.")
+                print("WARNING! Empty input — using default unique element order.")
                 return unique_elements.copy()
             if (len(sort_elements) == len(unique_elements) and
                     set(sort_elements) == set(unique_elements)):
@@ -554,7 +554,7 @@ Choices of move mode
         mode = input("Enter Choice: ")
         if mode in ('1', '2'):
             break
-        print("ERROR!! Must choose mode 1 or 2")
+        print("ERROR! Must choose mode 1 or 2")
 
     print("""
 Coordinate system
@@ -565,7 +565,7 @@ Coordinate system
         coord = input("Enter Choice: ")
         if coord in ('1', '2'):
             break
-        print("ERROR!! Must choose 1 or 2")
+        print("ERROR! Must choose 1 or 2")
 
     use_direct = coord == '2'
 
