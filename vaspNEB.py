@@ -426,6 +426,10 @@ def interpolate_idpp(initial, final, n_images, dynamic_cell):
     For dynamic cell cases the method falls back to linear cell interpolation
     while applying IDPP only to the atomic coordinates.
 
+    Selective Dynamics flags of the initial POSCAR are respected: the cost is
+    minimised over the fractional coordinates flagged T only, so coordinates
+    flagged F stay on the linear path (unchanged when both endpoints agree).
+
     Parameters
     ----------
     initial      : dict — read_POSCAR output for the initial image
@@ -481,8 +485,16 @@ def interpolate_idpp(initial, final, n_images, dynamic_cell):
     # IDPP cost (Smidstrup et al.): sum over atom pairs of (d - d_target)^2 / d^4, with analytic gradient
     off_diagonal = ~np.eye(n_atoms, dtype=bool)
 
-    def idpp_cost(x_flat, d_target, lattice_matrix):
-        cart = x_flat.reshape(n_atoms, 3)
+    # Selective Dynamics: optimise only the fractional coordinates flagged T
+    if initial["selective_dynamics"]:
+        free = np.char.upper(np.char.strip(initial["flags"].astype(str))) != 'F'
+    else:
+        free = np.ones((n_atoms, 3), dtype=bool)
+    if not free.all():
+        print(f"REMIND! {np.count_nonzero(~free)} coordinate(s) flagged F in Selective dynamics "
+              "are kept on the linear path during IDPP.")
+
+    def idpp_cost_cartesian(cart, d_target, lattice_matrix):
         vectors = pair_vectors(cart, lattice_matrix)
         d = np.sqrt(np.sum(vectors ** 2, axis=-1))
         np.fill_diagonal(d, 1.0)
@@ -490,19 +502,30 @@ def interpolate_idpp(initial, final, n_images, dynamic_cell):
         cost = 0.5 * np.sum(residual ** 2 / d ** 4)
         d_cost = residual / d ** 4 - 2.0 * residual ** 2 / d ** 5   # derivative of each pair term w.r.t. d
         gradient = 2.0 * np.sum((d_cost / d)[:, :, np.newaxis] * vectors, axis=1)
-        return cost, gradient.flatten()
+        return cost, gradient
+
+    def idpp_cost(x_free, frac_seed, d_target, lattice_matrix):
+        """IDPP cost and gradient as a function of the free fractional coordinates."""
+        frac = frac_seed.copy()
+        frac[free] = x_free
+        cost, gradient_cartesian = idpp_cost_cartesian(frac @ lattice_matrix, d_target, lattice_matrix)
+        gradient_direct = gradient_cartesian @ lattice_matrix.T   # chain rule: dr/df = lattice
+        return cost, gradient_direct[free]
 
     images = []
     for k in range(total_frames):
         lattice_matrix_k = lattices[k]
         cartesian_k = linear_cartesian[k]
-        if 0 < k < total_frames - 1:
+        if 0 < k < total_frames - 1 and free.any():
             t = k / (total_frames - 1)
             d_target = d_ini + t * (d_fin - d_ini)
-            result = minimize(idpp_cost, cartesian_k.flatten(), args=(d_target, lattice_matrix_k),
+            frac_seed = positions_initial + t * displacement_direct
+            result = minimize(idpp_cost, frac_seed[free], args=(frac_seed, d_target, lattice_matrix_k),
                               jac=True, method='L-BFGS-B',
                               options={'maxiter': 1000, 'ftol': 1e-10, 'gtol': 1e-6})
-            cartesian_k = result.x.reshape(n_atoms, 3)
+            frac_k = frac_seed.copy()
+            frac_k[free] = result.x
+            cartesian_k = frac_k @ lattice_matrix_k
         positions_direct_k = cartesian_to_direct(lattice_matrix_k, cartesian_k)
         images.append({"lattice_matrix": lattice_matrix_k,
                        "positions_direct": positions_direct_k})
