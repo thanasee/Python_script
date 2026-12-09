@@ -2,7 +2,6 @@
 
 from sys import argv, exit
 import os
-import re
 import readline
 import numpy as np
 import h5py as h5
@@ -45,8 +44,11 @@ def find_kappa_files():
 
     Scans the current directory for files matching the pattern 'kappa-m*.hdf5',
     which are the default output files from phono3py thermal conductivity calculations.
-    Files are sorted in ascending order by the mesh number extracted from the filename
-    (e.g., kappa-m20.hdf5 < kappa-m30.hdf5 < kappa-m40.hdf5).
+    Files are sorted by the q-mesh stored in each file: first by the number of
+    q-points (Q_x * Q_y * Q_z), then by the mesh itself. The digits in the file
+    name are not used, because joined digits do not order meshes correctly
+    (e.g. kappa-m24241 = 24x24x1 = 576 points sorts before kappa-m30181 =
+    30x18x1 = 540 points).
 
     Returns
     -------
@@ -62,13 +64,29 @@ def find_kappa_files():
     if not files:
         print("ERROR! kappa hdf5 files are not found.")
         exit(1)
-    return sorted(files, key=mesh_number)
+    return sorted(files, key=mesh_key)
 
 
-def mesh_number(filename):
-    """Extract the integer mesh number from a kappa-mXXX.hdf5 filename."""
-    match = re.search(r"kappa-m(\d+)\.hdf5", filename)
-    return int(match.group(1)) if match else float('inf')
+def mesh_key(filename):
+    """Sorting key from the q-mesh stored in a kappa HDF5 file.
+
+    Parameters
+    ----------
+    filename : str
+        Path to a kappa-m*.hdf5 file.
+
+    Returns
+    -------
+    tuple
+        (number of q-points, Q_x, Q_y, Q_z, filename); files without a
+        readable 'mesh' dataset are placed last, in name order.
+    """
+    try:
+        with h5.File(filename, 'r') as f:
+            mesh = [int(x) for x in np.array(f["mesh"]).ravel()[:3]]
+        return (int(np.prod(mesh)), *mesh, filename)
+    except (OSError, KeyError, ValueError):
+        return (float('inf'), 0, 0, 0, filename)
 
 
 def load(f, key):
