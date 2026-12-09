@@ -323,7 +323,7 @@ def check_elements(elements):
         while True:
             sort_elements = input("Enter the desired element order (separate by space): ").split()
             if len(sort_elements) == 0:
-                print("Warning! Empty input — using default unique element order.\n")
+                print("WARNING! Empty input — using default unique element order.\n")
                 return unique_elements.copy()
             if (len(sort_elements) == len(unique_elements) and
                     set(sort_elements) == set(unique_elements)):
