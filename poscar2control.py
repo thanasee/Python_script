@@ -422,14 +422,8 @@ def get_vacuum_thickness(lattice_matrix, species, positions_cartesian, positions
     while True:
         choice = input("Use effective thickness as new cell thickness? (Y/N): ").strip().lower()
         if choice.startswith('y'):
-            new_length = t_eff
-            if new_length > z_range + 1e-4:
-                break
-            else:
-                print(f"ERROR! Effective thickness ({new_length:.6f} Å) is not "
-                      f"larger than the atomic span ({z_range:.6f} Å).")
-                print("Please enter a custom value instead.")
-                choice = 'n'  # fall through to manual entry below
+            new_length = t_eff   # always larger than z_range (vdW radii > 0)
+            break
 
         if choice.startswith('n'):
             print(f"REMIND! The cell thickness must be larger than the atomic span ({z_range:.6f} Å).")
