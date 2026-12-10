@@ -926,8 +926,8 @@ def main():
         write_POSCAR(mapped_file, poscar["lattice_matrix"], mapping["elements"], mapping["atom_counts"],
                      mapping["positions_cartesian"], mapping["positions_direct"],
                      poscar["selective_dynamics"], mapping["flags"], labels, poscar["is_direct"])
-        print(f"\nREMIND! Repeated element blocks were regrouped by element.")
-        print(f"        Atom indexes and labels below follow the regrouped order, not the input file.")
+        print("\nREMIND! Repeated element blocks were regrouped by element.")
+        print("        Atom indexes and labels below follow the regrouped order, not the input file.")
         print(f"        Regrouped structure written to: {mapped_file}")
 
 
