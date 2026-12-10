@@ -17,6 +17,7 @@ and calculates piezoelectric strain tensor by getting elastic coefficients.
 If the ionic part is found, you choose electronic + ionic (relaxed-ion) or electronic only (clamped-ion);
 otherwise electronic only (clamped-ion) is used.
 Elastic tensor is read from OUTCAR (last TOTAL ELASTIC MODULI block) -> Elastic.dat -> manual input.
+For 2D, C16 and C26 from OUTCAR are set to 0 unless the lattice is oblique (as in vaspMechanics.py).
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
@@ -307,13 +308,117 @@ def get_elastic_tensor(outcar_lines):
     return read_elastic_manual(), 'manual', 'unknown'
 
 
-def compute_piezo_2d(structure, piezostress_coef, elastic_coef):
+def get_2d_lattice_type(lattice_matrix, length_tol=1e-4, angle_tol=1e-2):
+    """Classify the 2D Bravais lattice from the in-plane cell vectors a and b.
+
+    The two vectors are first Gauss-reduced (|a| <= |b|, |a.b| <= |a|^2/2,
+    gamma in [60, 90] degrees), so the result does not depend on the choice
+    of cell vectors. Only the cell shape is used (no atoms); this is the
+    fallback when spglib has no layer-group support.
+
+    Parameters
+    ----------
+    lattice_matrix : np.ndarray, shape (3, 3)
+        Lattice vectors as rows (Angstrom); c is the vacuum direction.
+    length_tol : float
+        Relative tolerance for equal lengths.
+    angle_tol : float
+        Tolerance for the angle gamma (degrees).
+
+    Returns
+    -------
+    lattice_type : str
+        'square', 'rectangular', 'centered_rectangular', 'hexagonal' or 'oblique'.
+    """
+
+    a, b = np.array(lattice_matrix[0], float), np.array(lattice_matrix[1], float)
+    while True:                                   # 2D Gauss reduction
+        if a @ a > b @ b:
+            a, b = b, a
+        m = np.round((a @ b) / (a @ a))
+        if m == 0:
+            break
+        b = b - m * a
+    if a @ b < 0:
+        b = -b                                    # gamma in [60, 90]
+
+    length_a, length_b = np.linalg.norm(a), np.linalg.norm(b)
+    gamma = np.degrees(np.arccos(np.clip(a @ b / (length_a * length_b), -1., 1.)))
+    equal_length = np.isclose(length_a, length_b, rtol=length_tol, atol=0.)
+    half_projection = np.isclose(2. * (a @ b), a @ a, rtol=length_tol, atol=0.)   # b.a = |a|^2/2
+
+    if np.abs(gamma - 90.) <= angle_tol:
+        return 'square' if equal_length else 'rectangular'
+    if equal_length and np.abs(gamma - 60.) <= angle_tol:
+        return 'hexagonal'
+    if equal_length or half_projection:
+        return 'centered_rectangular'
+    return 'oblique'
+
+
+def get_2d_symmetry(structure, symprec=1e-3):
+    """Find the layer group of a 2D structure (vacuum along c) with spglib.
+
+    The lattice type follows from the layer-group number:
+        1-7 oblique, 8-48 rectangular (centered if the symbol starts
+        with 'c'), 49-64 square, 65-80 hexagonal.
+    If spglib is missing or too old, the lattice type comes from the cell
+    shape only.
+
+    Parameters
+    ----------
+    structure : ase.Atoms
+        ASE Atoms object containing the crystal structure.
+    symprec : float
+        Symmetry tolerance in Angstrom.
+
+    Returns
+    -------
+    lattice_type : str
+        'square', 'rectangular', 'centered_rectangular', 'hexagonal' or 'oblique'.
+    description : str
+        Text for the output, e.g. 'layer group No. 78, p-6m2'.
+    """
+
+    lattice_matrix = np.array(structure.cell)
+    try:
+        import spglib
+        get_layer = spglib.get_symmetry_layerdataset
+    except (ImportError, AttributeError):
+        print("WARNING! spglib with layer-group support (get_symmetry_layerdataset) was not found.")
+        print("         The lattice type is taken from the cell shape.")
+        return get_2d_lattice_type(lattice_matrix), "from cell shape only"
+
+    cell = (lattice_matrix, structure.get_scaled_positions(), structure.get_atomic_numbers())
+    dataset = get_layer(cell, aperiodic_dir=2, symprec=symprec)
+    if dataset is None:
+        print("WARNING! spglib could not find the layer group. The lattice type is taken from the cell shape.")
+        return get_2d_lattice_type(lattice_matrix), "from cell shape only"
+
+    number = dataset.number
+    symbol = dataset.international.strip()
+    if number <= 7:
+        lattice_type = 'oblique'
+    elif number <= 48:
+        lattice_type = 'centered_rectangular' if symbol.startswith('c') else 'rectangular'
+    elif number <= 64:
+        lattice_type = 'square'
+    else:
+        lattice_type = 'hexagonal'
+
+    return lattice_type, f"layer group No. {number}, {symbol}"
+
+
+def compute_piezo_2d(structure, piezostress_coef, elastic_coef, elastic_source):
     """Compute the 2D piezoelectric stress tensor and elastic tensor for a 2D material.
 
     Calculates the vacuum-layer thickness (factor_2d) from the out-of-plane
     lattice vector and uses it to convert bulk VASP tensors to 2D sheet
     quantities. Only the in-plane components (indices 1, 2, 6 in Voigt
-    notation, corresponding to xx, yy, xy) are retained.
+    notation, corresponding to xx, yy, xy) are retained. An elastic tensor
+    from OUTCAR is processed as in vaspMechanics.py: C16 and C26 are set to
+    zero unless the 2D lattice is oblique. Elastic.dat and manual input are
+    used as given.
 
     Unit conversions
     ----------------
@@ -331,6 +436,8 @@ def compute_piezo_2d(structure, piezostress_coef, elastic_coef):
     elastic_coef : numpy.ndarray, shape (3, 3) or (6, 6)
         Elastic stiffness tensor: (6, 6) in GPa (OUTCAR, Elastic.dat, or
         manual input) or (3, 3) in N/m (Elastic.dat or manual input).
+    elastic_source : str
+        'OUTCAR', 'Elastic.dat', or 'manual'.
 
     Returns
     -------
@@ -341,6 +448,8 @@ def compute_piezo_2d(structure, piezostress_coef, elastic_coef):
     factor_2d : float
         Out-of-plane cell thickness in Å, used as the 2D conversion
         factor and passed to check_stability_2d().
+    description : str or None
+        Lattice type and layer group for Elastic.dat (OUTCAR input only).
     """
 
     vector_a = structure.cell[0]
@@ -361,7 +470,17 @@ def compute_piezo_2d(structure, piezostress_coef, elastic_coef):
         print("ERROR!\nElastic tensor for 2D materials must be 3x3 or 6x6. Got shape:", elastic_coef.shape)
         exit(1)
 
-    return piezostress_2d, elastic_2d, factor_2d
+    description = None
+    if elastic_source == 'OUTCAR':
+        lattice_type, layer_group = get_2d_symmetry(structure)
+        print(f"This material is {lattice_type} ({layer_group}).")
+        description = f"{lattice_type} ({layer_group})"
+        # C16 and C26 vanish for every non-oblique lattice
+        elastic_2d = elastic_2d.copy()
+        if lattice_type != 'oblique':
+            elastic_2d[0, 2] = elastic_2d[2, 0] = elastic_2d[1, 2] = elastic_2d[2, 1] = 0.
+
+    return piezostress_2d, elastic_2d, factor_2d, description
 
 
 def check_stability_2d(elastic_2d, factor_2d):
@@ -388,12 +507,12 @@ def check_stability_2d(elastic_2d, factor_2d):
         exit(1)
 
 
-def write_elastic_2d(elastic_2d, write_file=True):
+def write_elastic_2d(elastic_2d, write_file=True, description=None):
     """Write the 2D elastic stiffness tensor to file and print to screen.
 
     Saves the in-plane elastic tensor components to 'Elastic.dat' (skipped
-    when write_file is False, i.e. Elastic.dat was the input) and prints
-    the same values to standard output.
+    when write_file is False, i.e. Elastic.dat was the input) in the same
+    format as vaspMechanics.py, and prints the same values to standard output.
 
     Parameters
     ----------
@@ -402,16 +521,21 @@ def write_elastic_2d(elastic_2d, write_file=True):
         ordered as [[C11, C12, C16], [C12, C22, C26], [C16, C26, C66]].
     write_file : bool
         Write 'Elastic.dat' if True.
+    description : str or None
+        Lattice type and layer group, written as a '#' line if given.
     """
 
-    C11 = elastic_2d[0, 0]; C22 = elastic_2d[1, 1]; C66 = elastic_2d[2, 2]
-    C12 = elastic_2d[0, 1]; C16 = elastic_2d[0, 2]; C26 = elastic_2d[1, 2]
+    # print 0.0000, not -0.0000, for components set to zero
+    tensor = np.where(np.abs(elastic_2d) < 5e-5, 0., elastic_2d)
+    C11, C22, C12 = tensor[0, 0], tensor[1, 1], tensor[0, 1]
+    C16, C26, C66 = tensor[0, 2], tensor[1, 2], tensor[2, 2]
 
     header = (
         "# Elastic tensor(N/m)\n"
-        "#       C11         C12         C16\n"
-        "#       C12         C22         C26\n"
-        "#       C16         C26         C66\n\n"
+        + (f"# {description}\n" if description is not None else "")
+        + "#     C11         C12         C16\n"
+        "#     C12         C22         C26\n"
+        "#     C16         C26         C66\n\n"
     )
     rows = (
         f"   {C11:>11.4f} {C12:>11.4f} {C16:>11.4f}\n"
@@ -424,13 +548,7 @@ def write_elastic_2d(elastic_2d, write_file=True):
     else:
         print("Elastic.dat was used as input and is not overwritten.")
 
-    print("\n# Elastic tensor(N/m)\n"
-          "#     C11         C12         C16\n"
-          "#     C12         C22         C26\n"
-          "#     C16         C26         C66\n\n"
-          f"   {C11:>11.4f} {C12:>11.4f} {C16:>11.4f}\n"
-          f"   {C12:>11.4f} {C22:>11.4f} {C26:>11.4f}\n"
-          f"   {C16:>11.4f} {C26:>11.4f} {C66:>11.4f}\n")
+    print("\n" + header + rows)
 
 
 def write_piezostress_2d(piezostress_2d, piezo_label):
@@ -533,9 +651,10 @@ def run_2d(structure, piezostress_coef, elastic_coef, elastic_source, piezo_labe
         Header labels for the stress and strain output files.
     """
 
-    piezostress_2d, elastic_2d, factor_2d = compute_piezo_2d(structure, piezostress_coef, elastic_coef)
+    piezostress_2d, elastic_2d, factor_2d, description = compute_piezo_2d(structure, piezostress_coef,
+                                                                          elastic_coef, elastic_source)
 
-    write_elastic_2d(elastic_2d, elastic_source != 'Elastic.dat')
+    write_elastic_2d(elastic_2d, elastic_source != 'Elastic.dat', description)
     write_piezostress_2d(piezostress_2d, piezo_label)
     check_stability_2d(elastic_2d, factor_2d)
 
