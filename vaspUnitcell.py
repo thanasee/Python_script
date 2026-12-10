@@ -413,6 +413,9 @@ def find_unitcell(lattice_matrix, positions_direct, species, symprec=1e-5):
     cell is the spglib standard conventional cell, except for hexagonal and
     trigonal lattices, whose hexagonal cell is made rectangular (a, a + 2b, c).
     Both are rotated back to the input frame and passed to exact_transform().
+    The input metric tensor G = L @ L.T is symmetrized over the point group
+    (operations of the standard setting from the spglib database, written in
+    the input basis), which removes a small lattice distortion of the input.
 
     Parameters
     ----------
@@ -426,6 +429,7 @@ def find_unitcell(lattice_matrix, positions_direct, species, symprec=1e-5):
     dict with keys:
         primitive     : np.ndarray (3, 3) — M, primitive = M @ lattice_matrix
         conventional  : np.ndarray (3, 3) — M, conventional = M @ lattice_matrix
+        metric        : np.ndarray (3, 3) — symmetrized metric tensor of the input lattice (Å^2)
         mapping       : np.ndarray (N,)   — primitive-atom index of each input atom
         international : str               — space-group symbol
         number        : int               — space-group number
@@ -443,6 +447,15 @@ def find_unitcell(lattice_matrix, positions_direct, species, symprec=1e-5):
     # Standard cells (rotated, idealized) -> input frame; hexagonal -> rectangular
     rotation = get("std_rotation_matrix")
     conventional_lattice = np.array(get("std_lattice"))
+
+    # Symmetrized metric: point operations W of the standard setting, written in the
+    # input basis as S^T W S^-T with standard = S @ lattice_matrix (S exact fractions)
+    standard = np.array([[float(Fraction(x).limit_denominator(12)) for x in row]
+                         for row in conventional_lattice @ rotation @ np.linalg.inv(lattice_matrix)])
+    operations = np.unique(spglib.get_symmetry_from_database(get("hall_number"))["rotations"], axis=0)
+    metric = lattice_matrix @ lattice_matrix.T
+    metric = sum(w.T @ metric @ w for w in
+                 (standard.T @ op @ np.linalg.inv(standard.T) for op in operations)) / len(operations)
     n_conventional = len(get("std_types"))
     if 143 <= get("number") <= 194:
         conventional_lattice = np.array([[1, 0, 0], [1, 2, 0], [0, 0, 1]]) @ conventional_lattice
@@ -452,31 +465,32 @@ def find_unitcell(lattice_matrix, positions_direct, species, symprec=1e-5):
                                              len(primitive[2]) / len(species)),
             "conventional":  exact_transform(lattice_matrix, conventional_lattice @ rotation,
                                              n_conventional / len(species)),
+            "metric":        metric,
             "mapping":       np.array(get("mapping_to_primitive")),
             "international": get("international"),
             "number":        get("number")}
 
 
-def build_lattice(lattice_matrix, transform):
-    """Build the new lattice from the input vectors and align a along x, b in the xy plane.
+def build_lattice(metric, transform):
+    """Build the new lattice with a along x and b in the xy plane.
 
-    The lattice is M @ lattice_matrix with the exact M from find_unitcell(),
-    rotated (QR decomposition) so that a is along x and b lies in the xy plane.
-    Components below 1e-10 Å are set to zero.
+    The new metric tensor is M @ G @ M.T, with the exact M and the symmetrized
+    input metric G from find_unitcell(). Its Cholesky decomposition gives the
+    lower-triangular lattice (a along x, b in the xy plane; the same rotation
+    as a QR decomposition, but zeros in G stay exact). Components below
+    1e-10 Å are set to zero.
 
     Parameters
     ----------
-    lattice_matrix : np.ndarray (3, 3) — input lattice vectors in Å (rows)
-    transform      : np.ndarray (3, 3) — M, new = M @ lattice_matrix
+    metric    : np.ndarray (3, 3) — symmetrized metric tensor of the input lattice (Å^2)
+    transform : np.ndarray (3, 3) — M, new = M @ lattice_matrix
 
     Returns
     -------
     new_lattice : np.ndarray (3, 3) — new lattice vectors in Å (rows)
     """
 
-    new_lattice = transform @ lattice_matrix
-    q, r = np.linalg.qr(new_lattice.T)
-    new_lattice = (np.diag(np.sign(np.diag(r))) @ r).T
+    new_lattice = np.linalg.cholesky(transform @ metric @ transform.T)
     new_lattice[np.abs(new_lattice) < 1e-10] = 0.0
     new_lattice += 0.0
 
@@ -677,7 +691,7 @@ def main():
     source = "primitive" if is_primitive else "conventional" if is_conventional else "non-primitive"
     target = "conventional" if is_primitive else "primitive"
 
-    new_lattice = build_lattice(unformat["lattice_matrix"], unitcell[target])
+    new_lattice = build_lattice(unitcell["metric"], unitcell[target])
     if is_primitive:
         new = expand_atoms(mapping, unitcell, new_lattice, unformat["selective_dynamics"])
     else:
