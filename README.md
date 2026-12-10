@@ -364,6 +364,8 @@ Usage: vaspTwist.py <POSCAR1> [POSCAR2]
 - **Homobilayer** — exact CSL angles for hexagonal and square lattices (zero strain); other lattices use the heterobilayer search
 - **Heterobilayer** — lattice-vector matching within 5% strain
 
+Each monolayer is first moved in-plane so its highest-symmetry point (origin of the spglib standard layer-group setting) lies on the twist axis at the cell origin.
+
 Limits: 500 atoms, θ = 0–180°. Candidates are saved to `TWIST_LIST.dat` and reused for the same input; selected ones are written to `<index>_<theta>_<atoms>/<shift_no>_<stacking_label>/POSCAR`, with the gap as in `vaspStack.py`.
 
 #### `vaspAdsorb.py`
