@@ -10,9 +10,9 @@ def usage():
     """Print usage information and exit."""
 
     print("""
-Usage: vaspBorn.py <OUTCAR or vasprun.xml>
+Usage: vaspBorn.py <OUTCAR, vasprun.xml or vaspout.h5>
 
-This script reads a VASP OUTCAR or vasprun.xml file and extracts:
+This script reads a VASP OUTCAR, vasprun.xml or vaspout.h5 file and extracts:
   - Static (ion-clamped) dielectric tensor
   - Born effective charge tensors for each ion
 
@@ -249,6 +249,78 @@ def read_vasprun(filepath):
         exit(1)
 
     return dielectric, born_charges, nions, (lattice, positions, symbols)
+
+
+def read_vaspout(filepath):
+    """Read Born effective charges and static dielectric tensor from vaspout.h5.
+
+    Follows phonopy's get_born_vaspout(). The ion-clamped dielectric tensor
+    is results/linear_response/electron_dielectric_tensor. Born effective
+    charges are results/linear_response/born_charges, stored transposed
+    relative to vasprun.xml and OUTCAR, so each tensor is transposed back.
+    The structure comes from input/poscar. h5py is needed only here.
+
+    Parameters
+    ----------
+    filepath : str
+        Path to the vaspout.h5 file.
+
+    Returns
+    -------
+    dielectric : numpy.ndarray, shape (3, 3)
+        Ion-clamped dielectric tensor, dimensionless.
+    born_charges : numpy.ndarray, shape (NIONS, 3, 3)
+        Born effective charge tensor for each ion, in units of
+        elementary charge (e), in the same orientation as vasprun.xml.
+    nions : int
+        Number of ions in the cell.
+    cell : tuple
+        (lattice, fractional positions, symbols) of the input structure.
+    """
+
+    try:
+        import h5py
+    except ImportError:
+        print("ERROR!\nh5py is required to read vaspout.h5 (pip install h5py).")
+        exit(1)
+
+    with h5py.File(filepath, 'r') as f:
+        linear_response = f.get('results/linear_response')
+        if (linear_response is None or 'born_charges' not in linear_response
+                or 'electron_dielectric_tensor' not in linear_response):
+            print("ERROR!\nvaspout.h5 does not contain Born effective charges and a dielectric tensor.\n"
+                  "Run VASP with LEPSILON = .TRUE. (or LCALCEPS).")
+            exit(1)
+
+        # born_charges[i] is stored as Z*^T relative to vasprun.xml/OUTCAR
+        born_charges = np.array(linear_response['born_charges'][()]).transpose(0, 2, 1)
+        dielectric = np.array(linear_response['electron_dielectric_tensor'][()])
+
+        poscar = f['input/poscar']
+        scale = float(poscar['scale'][()])
+        lattice = np.array(poscar['lattice_vectors'][()])
+        if scale < 0:
+            # Negative scale is the target volume
+            lattice = lattice * (abs(scale) / abs(np.linalg.det(lattice))) ** (1. / 3.)
+        else:
+            lattice = lattice * scale
+
+        positions = np.array(poscar['position_ions'][()])
+        if not int(poscar['direct_coordinates'][()]):
+            positions = (positions * scale) @ np.linalg.inv(lattice)
+
+        types = [t.decode().strip() if isinstance(t, bytes) else str(t).strip()
+                 for t in poscar['ion_types'][()]]
+        counts = poscar['number_ion_types'][()]
+        symbols = [t for t, n in zip(types, counts) for _ in range(int(n))]
+
+    nions = len(born_charges)
+    if len(symbols) != nions:
+        print(f"ERROR!\nNumber of ions ({len(symbols)}) does not match "
+              f"number of Born charge tensors ({nions}).")
+        exit(1)
+
+    return dielectric, born_charges, nions, (lattice.tolist(), positions.tolist(), symbols)
 
 
 def format_val(x):
@@ -490,9 +562,13 @@ def main():
         exit(1)
 
     filename = os.path.basename(filepath)
+    with open(filepath, 'rb') as f:
+        is_hdf5 = f.read(8) == b'\x89HDF\r\n\x1a\n'
 
     # Dispatch by filename
-    if filename == 'vasprun.xml':
+    if filename.endswith('.h5') or is_hdf5:
+        dielectric, born_charges, nions, cell = read_vaspout(filepath)
+    elif filename == 'vasprun.xml':
         dielectric, born_charges, nions, cell = read_vasprun(filepath)
     elif filename == 'OUTCAR':
         dielectric, born_charges, nions, cell = read_OUTCAR(filepath)
