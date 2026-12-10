@@ -284,6 +284,13 @@ Reflects the structure across the XY, XZ or YZ plane, keeping the cell right-han
 Usage: vaspMirror.py <POSCAR> <output POSCAR>
 ```
 
+#### `vaspSwap.py`
+**Inspired by:** [VASPKIT](https://vaspkit.com/)
+
+Swaps two lattice vectors (as VASPKIT task 405), keeping the cell right-handed.
+
+Usage: vaspSwap.py <POSCAR> <output POSCAR>
+
 #### `vaspRotate.py`
 
 Rotates atoms about x, y, z or a custom axis by an angle in degrees.
