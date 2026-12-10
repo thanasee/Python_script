@@ -346,6 +346,30 @@ def check_elements(elements):
         return None
 
 
+def get_bilayer_order(bottom, top, homobilayer):
+    """Return the element order of the bilayer.
+
+    Homobilayer: both layers follow the order of the bottom layer, with no
+    prompt (unless the layer itself has repeated element blocks; then the
+    user is asked once). Heterobilayer: the user is asked only if the two
+    layers share an element or a layer has repeated blocks.
+
+    Parameters
+    ----------
+    bottom, top : dict — from read_POSCAR
+    homobilayer : bool
+
+    Returns
+    -------
+    list[str] or None — element order, or None if no reordering is needed
+    """
+
+    if homobilayer:
+        order = check_elements(bottom["elements"])
+        return order if order is not None else list(dict.fromkeys(bottom["elements"]))
+    return check_elements(bottom["elements"] + top["elements"])
+
+
 def mapping_elements(elements, atom_counts, positions_cartesian, positions_direct,
                      species, selective_dynamics, flags, sort_elements=None):
     """Re-order atoms so that each element block is contiguous and sorted canonically.
@@ -2128,7 +2152,7 @@ def run_new_search(bottom_file, top_file, bottom, top, working_dir, twist_list_p
         print(f"\nHeterobilayer: {bottom_file}  +  {top_file}")
 
     bilayer_elements = bottom["elements"] + top["elements"]
-    sort_elements    = check_elements(bilayer_elements)
+    sort_elements    = get_bilayer_order(bottom, top, homobilayer)
     known_elements   = sort_elements if sort_elements is not None else bilayer_elements
 
     candidates = run_search_dispatch(bottom, top, sort_elements, known_elements)
@@ -2192,7 +2216,7 @@ def run_from_twist_list(twist_list_path, working_dir, saved_bottom, saved_top,
         print(f"\nHeterobilayer (from {TWIST_LIST_FILE}): {saved_bottom}  +  {saved_top}")
 
     bilayer_elements = bottom["elements"] + top["elements"]
-    sort_elements    = check_elements(bilayer_elements)
+    sort_elements    = get_bilayer_order(bottom, top, homobilayer)
     known_elements   = sort_elements if sort_elements is not None else bilayer_elements
 
     candidates = read_twist_list(twist_list_path, bottom["lattice_matrix"], top["lattice_matrix"])
