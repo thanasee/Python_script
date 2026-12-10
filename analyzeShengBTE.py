@@ -356,7 +356,7 @@ def write_phase_space_vs_frequency(filepath, frequency, n_bands, phase_space, to
         Scalar total phase space (from *_total file).
     """
     with open(filepath, 'w') as o:
-        o.write(f"# Phase space vs Frequency\n")
+        o.write("# Phase space vs Frequency\n")
         o.write(f"# Total phase space is {total_phase_space:>14.4e}\n")
         for band_index in range(n_bands):
             o.write(f"\n# Band-Index: {band_index + 1}\n")
@@ -408,7 +408,7 @@ def write_weighted_phase_space_vs_frequency(filepath, frequency, n_bands, weight
         Weighted phase space values.
     """
     with open(filepath, 'w') as o:
-        o.write(f"# Weighted phase space vs Frequency\n")
+        o.write("# Weighted phase space vs Frequency\n")
         for band_index in range(n_bands):
             o.write(f"\n# Band-Index: {band_index + 1}\n")
             o.write(P_HEADER + "\n")
@@ -460,7 +460,7 @@ def write_scattering_rate_vs_frequency(filepath, frequency, n_bands, gamma):
         Scattering rates in ps⁻¹.
     """
     with open(filepath, 'w') as o:
-        o.write(f"# Scattering rate vs Frequency\n")
+        o.write("# Scattering rate vs Frequency\n")
         for band_index in range(n_bands):
             o.write(f"\n# Band-Index: {band_index + 1}\n")
             o.write(GAMMA_HEADER + "\n")
@@ -508,7 +508,7 @@ def write_lifetime_vs_frequency(filepath, frequency, n_bands, tau):
         Phonon lifetimes in ps.
     """
     with open(filepath, 'w') as o:
-        o.write(f"# Lifetime vs Frequency\n")
+        o.write("# Lifetime vs Frequency\n")
         for band_index in range(n_bands):
             o.write(f"\n# Band-Index: {band_index + 1}\n")
             o.write(TAU_HEADER + "\n")
@@ -839,28 +839,28 @@ def main():
     if _exists(cv_path):
         cv_temperature, heat_capacity = read_heat_capacity(cv_path)
         if not np.array_equal(temperatures, cv_temperature):
-            print(f"WARNING! The temperature points from BTE.cvVsT do not match the temperature points from the T<temp>K directories.")
-            print(f"         Using temperature points from BTE.cvVsT.")
+            print("WARNING! The temperature points from BTE.cvVsT do not match the temperature points from the T<temp>K directories.")
+            print("         Using temperature points from BTE.cvVsT.")
         write_heat_capacity_vs_temperature("HeatCapacityVsT.dat", cv_temperature, heat_capacity)
 
     kappa_rta_path  = os.path.join(work_dir, "BTE.KappaTensorVsT_RTA")
     if _exists(kappa_rta_path):
         T_rta,  kappa_rta  = read_kappa_vs_temperature(kappa_rta_path)
         if not np.array_equal(temperatures, T_rta):
-            print(f"WARNING! The temperature points from BTE.KappaTensorVsT_RTA do not match the temperature points from the T<temp>K directories.")
-            print(f"         Using temperature points from BTE.KappaTensorVsT_RTA.")
+            print("WARNING! The temperature points from BTE.KappaTensorVsT_RTA do not match the temperature points from the T<temp>K directories.")
+            print("         Using temperature points from BTE.KappaTensorVsT_RTA.")
         write_kappa_vs_temperature("Kappa_RTAVsT.dat", T_rta, kappa_rta)
 
     kappa_conv_path = os.path.join(work_dir, "BTE.KappaTensorVsT_CONV")
     if _exists(kappa_conv_path):
         T_conv, kappa_conv = read_kappa_vs_temperature(kappa_conv_path)
         if not np.array_equal(temperatures, T_conv):
-            print(f"WARNING! The temperature points from BTE.KappaTensorVsT_CONV do not match the temperature points from the T<temp>K directories.")
-            print(f"         Using temperature points from BTE.KappaTensorVsT_CONV.")
+            print("WARNING! The temperature points from BTE.KappaTensorVsT_CONV do not match the temperature points from the T<temp>K directories.")
+            print("         Using temperature points from BTE.KappaTensorVsT_CONV.")
         write_kappa_vs_temperature("Kappa_CONVVsT.dat", T_conv, kappa_conv)
 
     p3_path = os.path.join(work_dir, "BTE.P3")
-    if _exists(p3_path):
+    if _exists(p3_path) and _exists(p3_path + "_total"):
         p3, total_p3, p3_n_qpoints, p3_n_bands = read_phase_space(p3_path)
         if (p3_n_qpoints, p3_n_bands) != (n_qpoints, n_bands):
             print(f"WARNING! BTE.P3 has {p3_n_qpoints} q-points and {p3_n_bands} bands, "
@@ -870,7 +870,7 @@ def main():
             write_phase_space_vs_frequency("P3VsFrequency.dat", frequency, n_bands, p3, total_p3)
 
     p3_plus_path = os.path.join(work_dir, "BTE.P3_plus")
-    if _exists(p3_plus_path):
+    if _exists(p3_plus_path) and _exists(p3_plus_path + "_total"):
         p3_plus, total_p3_plus, p3_plus_n_qpoints, p3_plus_n_bands = read_phase_space(p3_plus_path)
         if (p3_plus_n_qpoints, p3_plus_n_bands) != (n_qpoints, n_bands):
             print(f"WARNING! BTE.P3_plus has {p3_plus_n_qpoints} q-points and {p3_plus_n_bands} bands, "
@@ -880,7 +880,7 @@ def main():
             write_phase_space_vs_frequency("P3_AbsorptionVsFrequency.dat", frequency, n_bands, p3_plus, total_p3_plus)
 
     p3_minus_path = os.path.join(work_dir, "BTE.P3_minus")
-    if _exists(p3_minus_path):
+    if _exists(p3_minus_path) and _exists(p3_minus_path + "_total"):
         p3_minus, total_p3_minus, p3_minus_n_qpoints, p3_minus_n_bands = read_phase_space(p3_minus_path)
         if (p3_minus_n_qpoints, p3_minus_n_bands) != (n_qpoints, n_bands):
             print(f"WARNING! BTE.P3_minus has {p3_minus_n_qpoints} q-points and {p3_minus_n_bands} bands, "
@@ -891,7 +891,7 @@ def main():
 
     if fourphonon:
         p4_path = os.path.join(work_dir, "BTE.P4")
-        if _exists(p4_path):
+        if _exists(p4_path) and _exists(p4_path + "_total"):
             p4, total_p4, p4_n_qpoints, p4_n_bands = read_phase_space(p4_path)
             if (p4_n_qpoints, p4_n_bands) != (n_qpoints, n_bands):
                 print(f"WARNING! BTE.P4 has {p4_n_qpoints} q-points and {p4_n_bands} bands, "
@@ -901,7 +901,7 @@ def main():
                 write_phase_space_vs_frequency("P4VsFrequency.dat", frequency, n_bands, p4, total_p4)
 
         p4_plusplus_path = os.path.join(work_dir, "BTE.P4_plusplus")
-        if _exists(p4_plusplus_path):
+        if _exists(p4_plusplus_path) and _exists(p4_plusplus_path + "_total"):
             p4_plusplus, total_p4_plusplus, p4_plusplus_n_qpoints, p4_plusplus_n_bands = read_phase_space(p4_plusplus_path)
             if (p4_plusplus_n_qpoints, p4_plusplus_n_bands) != (n_qpoints, n_bands):
                 print(f"WARNING! BTE.P4_plusplus has {p4_plusplus_n_qpoints} q-points and {p4_plusplus_n_bands} bands, "
@@ -914,8 +914,9 @@ def main():
         p4_plusminus_path = os.path.join(work_dir, "BTE.P4_plusminus")
         if not os.path.exists(p4_plusminus_path):
             p4_plusminus_path = os.path.join(work_dir, "BTE.P4_plusmius")
-        if _exists(p4_plusminus_path):
-            p4_plusminus, total_p4_plusminus, p4_plusminus_n_qpoints, p4_plusminus_n_bands = read_phase_space(p4_plusminus_path, os.path.join(work_dir, "BTE.P4_plusminus_total"))
+        p4_plusminus_total_path = os.path.join(work_dir, "BTE.P4_plusminus_total")
+        if _exists(p4_plusminus_path) and _exists(p4_plusminus_total_path):
+            p4_plusminus, total_p4_plusminus, p4_plusminus_n_qpoints, p4_plusminus_n_bands = read_phase_space(p4_plusminus_path, p4_plusminus_total_path)
             if (p4_plusminus_n_qpoints, p4_plusminus_n_bands) != (n_qpoints, n_bands):
                 print(f"WARNING! BTE.P4_plusminus has {p4_plusminus_n_qpoints} q-points and {p4_plusminus_n_bands} bands, "
                       f"but BTE.omega has {n_qpoints} q-points and {n_bands} bands.")
@@ -924,7 +925,7 @@ def main():
                 write_phase_space_vs_frequency("P4_RedistributionVsFrequency.dat", frequency, n_bands, p4_plusminus, total_p4_plusminus)
 
         p4_minusminus_path = os.path.join(work_dir, "BTE.P4_minusminus")
-        if _exists(p4_minusminus_path):
+        if _exists(p4_minusminus_path) and _exists(p4_minusminus_path + "_total"):
             p4_minusminus, total_p4_minusminus, p4_minusminus_n_qpoints, p4_minusminus_n_bands = read_phase_space(p4_minusminus_path)
             if (p4_minusminus_n_qpoints, p4_minusminus_n_bands) != (n_qpoints, n_bands):
                 print(f"WARNING! BTE.P4_minusminus has {p4_minusminus_n_qpoints} q-points and {p4_minusminus_n_bands} bands, "
