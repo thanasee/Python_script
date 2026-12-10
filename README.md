@@ -329,7 +329,7 @@ Converts a primitive cell to the conventional cell (hexagonal and trigonal made 
 Usage: vaspUnitcell.py <POSCAR> <output POSCAR>
 ```
 
-The cell is built by an exact fractional matrix, so no numerical noise is added; input positions are kept (not symmetrized), and a warning is printed above 50 atoms.
+The cell is built by an exact fractional matrix with the lattice metric symmetrized over the point group (removes small distortions, e.g. |a| ≠ |b|), so no numerical noise is added; input positions are kept (not symmetrized), and a warning is printed above 50 atoms.
 
 #### `vaspStack.py`
 
