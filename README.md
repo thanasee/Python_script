@@ -175,7 +175,7 @@ Mechanical properties of 2D or 3D materials from the last `TOTAL ELASTIC MODULI`
 Usage: vaspMechanics.py <POSCAR> <OUTCAR>
 ```
 
-- **2D** (N/m, vacuum along c): lattice type from the spglib layer group, tensor averaged over its operations; E(θ), ν(θ), G(θ) → `Elastic.dat`, `Young.dat`, `Poisson.dat`, `Shear.dat`, `Extreme.dat`
+- **2D** (N/m, vacuum along c): lattice type from the spglib layer group, C16 = C26 = 0 unless oblique; E(θ), ν(θ), G(θ) → `Elastic.dat`, `Young.dat`, `Poisson.dat`, `Shear.dat`, `Extreme.dat`
 - **3D** (GPa): crystal system; Voigt-Reuss-Hill moduli, E, ν, sound velocities, Debye temperature, anisotropy indices → `Elastic.dat`, `Mechanics.dat`, `Anisotropy.dat`
 
 #### `ElasticTensor2D.py`
@@ -187,9 +187,9 @@ Usage: ElasticTensor2D.py pre  <structure file>   # Generate strained POSCARs
        ElasticTensor2D.py post                    # Fit energies/stresses and extract constants
 ```
 
-**`pre`:** saves the method to `METHOD`, detects the 2D lattice type (spglib layer group) and writes `unstrain/POSCAR` and `<strain set>/strain<±δ>/POSCAR` for strains from −2% to +2% (extra C16/C26 sets for oblique or rhombic cells); run VASP in `unstrain/` too.
+**`pre`:** saves the method to `METHOD`, detects the 2D lattice type (spglib layer group) and writes `unstrain/POSCAR` and `<strain set>/strain<±δ>/POSCAR` for strains from −2% to +2% (extra C16/C26 sets for oblique cells); run VASP in `unstrain/` too.
 
-**`post`:** fits energies (quadratic) or stresses (linear; needs ENCUT ≈ 1.3 × ENMAX) from each `OUTCAR`, skipping sets with missing or unconverged runs, averages the tensor over the layer-group operations, checks stability and writes E(θ), ν(θ), G(θ). A failed method does not stop the other.
+**`post`:** fits energies (quadratic) or stresses (linear; needs ENCUT ≈ 1.3 × ENMAX) from each `OUTCAR`, skipping sets with missing or unconverged runs, sets C16 = C26 = 0 unless the cell is oblique, checks stability and writes E(θ), ν(θ), G(θ). A failed method does not stop the other.
 
 **Output:** `StrainVsEnergy_<set>.dat`, `StrainVsStress_<set>.dat`, `Elastic.dat`, `Young.dat`, `Poisson.dat`, `Shear.dat` — with a `_<method>` suffix, plus `Elastic_compare.dat`, when both methods are used.
 
@@ -201,7 +201,7 @@ Piezoelectric stress tensor e (C/m<sup>2</sup>) from `OUTCAR` and strain tensor 
 Usage: vaspPiezoelectric.py <POSCAR> <OUTCAR>
 ```
 
-Relaxed-ion or clamped-ion is chosen if the ionic part is present; C comes from `OUTCAR`, `Elastic.dat` or manual input, and an unstable tensor stops the script.
+Relaxed-ion or clamped-ion is chosen if the ionic part is present; C comes from `OUTCAR`, `Elastic.dat` or manual input (a 2D C from `OUTCAR` gets C16 = C26 = 0 unless oblique, as in `vaspMechanics.py`; the others are used as given), and an unstable tensor stops the script.
 
 **Output:** `Elastic.dat`, `Piezoelectric_Stress.dat`, `Piezoelectric_Strain.dat`
 
@@ -289,7 +289,9 @@ Usage: vaspMirror.py <POSCAR> <output POSCAR>
 
 Swaps two lattice vectors (as VASPKIT task 405), keeping the cell right-handed.
 
+```
 Usage: vaspSwap.py <POSCAR> <output POSCAR>
+```
 
 #### `vaspRotate.py`
 
@@ -336,7 +338,7 @@ Converts a primitive cell to the conventional cell (hexagonal and trigonal made 
 Usage: vaspUnitcell.py <POSCAR> <output POSCAR>
 ```
 
-The cell is built by an exact fractional matrix with the lattice metric symmetrized over the point group (removes small distortions, e.g. |a| ≠ |b|), so no numerical noise is added; input positions are kept (not symmetrized), and a warning is printed above 50 atoms.
+The cell is built by an exact fractional matrix with the lattice metric symmetrized over the point group (removes deviations below SYMPREC = 1e-5 Å), so no numerical noise is added; input positions are kept (not symmetrized), and a warning is printed above 50 atoms.
 
 #### `vaspStack.py`
 
@@ -353,7 +355,7 @@ Usage: vaspStack.py <POSCAR>
 | rectangular | AA, AB<sub>x</sub>, AB<sub>y</sub>, AC | 0, 180° | F<sub>0</sub>, F<sub>z</sub>, F<sub>x</sub> |
 | oblique | AA, AB<sub>x</sub>, AB<sub>y</sub>, AC | 0, 180° | F<sub>0</sub>, F<sub>z</sub> |
 
-Duplicate flip/rotation pairs are skipped, giving 16, 30, 24 and 16 bilayers; rotations are clockwise seen from +z. The interlayer gap is the sum of the vdW radii of the two facing atoms.
+Duplicate flip/rotation pairs are skipped, giving 24, 30, 24 and 16 bilayers; rotations are clockwise seen from +z. The interlayer gap is the sum of the vdW radii of the two facing atoms.
 
 **Output:** `<i>_<flip>_<rot>_<stack>/POSCAR` and `STACK_LIST.dat`
 
@@ -434,7 +436,7 @@ Converts AIMD `vasprun.xml` files into one `ML_AB`, with a prompted equilibratio
 Usage: xml2mlab.py <vasprun1.xml> [vasprun2.xml ...]
 ```
 
-Reference energies are 0 and basis sets are dummies (use `ML_MODE = select`).
+Energies (free energy TOTEN) and masses (POMASS) are as in VASP's own `ML_AB`; reference energies are 0 and basis sets are dummies (use `ML_MODE = select`).
 
 #### `mergeMLAB.py`
 **Inspired by:** [utf/pymlff](https://github.com/utf/pymlff)
@@ -526,10 +528,10 @@ Usage: plotGrid.py <X.grd> <Y.grd> <CHGLAVG.grd> [output prefix]
 
 #### `vaspBorn.py`
 
-Ion-clamped dielectric tensor and Born effective charges from a DFPT (`LEPSILON = .TRUE.`) `OUTCAR` or `vasprun.xml`.
+Ion-clamped dielectric tensor and Born effective charges from a DFPT (`LEPSILON = .TRUE.`) `OUTCAR`, `vasprun.xml` or `vaspout.h5`.
 
 ```
-Usage: vaspBorn.py <OUTCAR or vasprun.xml>
+Usage: vaspBorn.py <OUTCAR, vasprun.xml or vaspout.h5>
 ```
 
 **Output:** `INCAR.LR` (`PHON_DIELECTRIC`, `PHON_BORN_CHARGES`) and `BORN` for Phonopy, symmetrized with Phonopy or spglib (raw values of all atoms, with a warning, if neither is installed).
