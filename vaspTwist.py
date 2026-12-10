@@ -578,6 +578,46 @@ def center_along_c(positions_direct):
     return new
 
 
+def move_to_symmetry_origin(layer, label):
+    """Move a monolayer in-plane so its highest-symmetry point sits at the cell origin.
+
+    The point is the origin of the spglib standard layer-group setting
+    (e.g. a 3-fold axis or an inversion centre), which need not be an atom.
+    The twist rotates the top layer about the cell origin, so this keeps
+    both layers' symmetry points on the rotation axis and the moire cells
+    as symmetric as possible. Only a and b are shifted; the layer is
+    unchanged without spglib (or if no layer group is found).
+
+    Parameters
+    ----------
+    layer : dict — from read_POSCAR (updated in place)
+    label : str  — name used in the printed message
+    """
+
+    dataset = None
+    try:
+        import spglib
+        numbers = [_ELEMENT_SYMBOLS.index(symbol) + 1 for symbol in layer["species"]]
+        dataset = spglib.get_symmetry_layerdataset((layer["lattice_matrix"], layer["positions_direct"], numbers),
+                                                   aperiodic_dir=2, symprec=1e-3)
+    except (ImportError, AttributeError):
+        pass
+
+    if dataset is None:
+        print(f"WARNING! spglib with layer-group support was not found (or no layer group) for {label}.")
+        print("         The twist rotates about the cell origin; put a symmetry centre of the")
+        print("         monolayer (e.g. an atom on a rotation axis) at the origin.")
+        return
+
+    # x_std = P x + p, so the standard origin in input fractional coordinates is -P^-1 p
+    origin = -np.linalg.solve(dataset.transformation_matrix, dataset.origin_shift)
+    origin = origin[:2] - np.round(origin[:2])
+    layer["positions_direct"][:, :2] = (layer["positions_direct"][:, :2] - origin) % 1.0
+    layer["positions_cartesian"] = direct_to_cartesian(layer["lattice_matrix"], layer["positions_direct"])
+    print(f"{label}: layer group No. {dataset.number} {dataset.international.strip()}; "
+          f"shifted by ({-origin[0] + 0.:.4f}, {-origin[1] + 0.:.4f}) in a, b to put its symmetry centre at the origin")
+
+
 def check_cell_height(bottom, top):
     """Warn if the cell is too short along c to hold the bilayer with real vacuum.
 
@@ -1715,20 +1755,22 @@ def get_2d_lattice_type(lattice_matrix):
         return 'oblique'
 
 
-def get_shift_grid(lattice_type):
+def get_shift_grid(lattice_type, lattice_matrix):
     """Return the high-symmetry stacking shift points for the given 2D lattice type.
 
     The shifts correspond to the irreducible high-symmetry points of the
     stacking space for each 2D Bravais lattice:
 
-        hexagonal   : AA (0,0),  AB   (1/3,2/3),  AB_prime (2/3,1/3)
+        hexagonal   : AA (0,0),  AB   (1/3,2/3),  AB_prime (2/3,1/3)   [gamma = 120°]
+                      AA (0,0),  AB   (1/3,1/3),  AB_prime (2/3,2/3)   [gamma = 60°]
         square      : AA (0,0),  AB   (1/2,0),    AC       (1/2,1/2)
         rectangular : AA (0,0),  AB_x (1/2,0),    AB_y     (0,1/2),  AC (1/2,1/2)
         oblique     : AA (0,0),  AB_x (1/2,0),    AB_y     (0,1/2),  AC (1/2,1/2)
 
     Parameters
     ----------
-    lattice_type : str — one of 'hexagonal', 'square', 'rectangular', 'oblique'
+    lattice_type   : str — one of 'hexagonal', 'square', 'rectangular', 'oblique'
+    lattice_matrix : np.ndarray (3, 3) — lattice vectors in Å (sets the hexagonal shifts)
 
     Returns
     -------
@@ -1736,6 +1778,10 @@ def get_shift_grid(lattice_type):
     """
 
     if lattice_type == "hexagonal":
+        if lattice_matrix[0] @ lattice_matrix[1] > 0:     # gamma = 60°
+            return [(0.0,       0.0,       "AA"),
+                    (1.0 / 3.0, 1.0 / 3.0, "AB"),
+                    (2.0 / 3.0, 2.0 / 3.0, "AB_prime")]
         return [(0.0,       0.0,       "AA"),
                 (1.0 / 3.0, 2.0 / 3.0, "AB"),
                 (2.0 / 3.0, 1.0 / 3.0, "AB_prime")]
@@ -1846,7 +1892,7 @@ def display_candidates(candidates):
         norm_A1      = np.linalg.norm(c["matched_bottom_lattice_matrix"][0])
         norm_A2      = np.linalg.norm(c["matched_bottom_lattice_matrix"][1])
         lattice_type = get_2d_lattice_type(c["lattice_matrix"])
-        n_stackings  = len(get_shift_grid(lattice_type))
+        n_stackings  = len(get_shift_grid(lattice_type, c["lattice_matrix"]))
         i11, i12, i21, i22 = c["indices1"]
         j11, j12, j21, j22 = c["indices2"]
         print(f"  {index + 1:>4}  {c['theta']:>9.1f}  {c['total_atoms']:>5}"
@@ -1870,7 +1916,7 @@ def prompt_selection(candidates):
     """
 
     total_poscars = sum(
-        len(get_shift_grid(get_2d_lattice_type(c["lattice_matrix"])))
+        len(get_shift_grid(get_2d_lattice_type(c["lattice_matrix"]), c["lattice_matrix"]))
         for c in candidates
     )
     print(f"\n  Selecting 'all' will write {total_poscars} POSCAR(s) total.")
@@ -2038,7 +2084,7 @@ def generate_POSCARs(chosen_indices, candidates, sort_elements, known_elements, 
         )
 
         lattice_type = get_2d_lattice_type(bilayer_lattice_matrix)
-        shifts       = get_shift_grid(lattice_type)
+        shifts       = get_shift_grid(lattice_type, bilayer_lattice_matrix)
         p_shift = len(str(len(shifts)))
 
         base_name = f"{str(index + 1).zfill(p_twist)}_{theta:.1f}_{total_atoms}"
@@ -2256,6 +2302,10 @@ def main():
     for layer in ([bottom] if top is bottom else [bottom, top]):
         layer["positions_direct"] = center_along_c(layer["positions_direct"])
         layer["positions_cartesian"] = direct_to_cartesian(layer["lattice_matrix"], layer["positions_direct"])
+    # Rotate about a symmetry point of each layer (the twist axis is the cell origin)
+    move_to_symmetry_origin(bottom, bottom_file)
+    if top is not bottom:
+        move_to_symmetry_origin(top, top_file)
     check_cell_height(bottom, top)
 
     working_dir       = os.getcwd()
