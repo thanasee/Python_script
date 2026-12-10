@@ -342,22 +342,15 @@ The cell is built by an exact fractional matrix with the lattice metric symmetri
 
 #### `vaspStack.py`
 
-Generates bilayers from one monolayer, for every flip × rotation × shift allowed by its 2D lattice.
+Generates bilayers from one monolayer, for every z-flip (F<sub>0</sub>, F<sub>z</sub>) × point operation of its 2D lattice × stacking shift, and writes only the symmetry-distinct ones.
 
 ```
 Usage: vaspStack.py <POSCAR>
 ```
 
-| Lattice | Shifts | Rotations | Flips |
-|---|---|---|---|
-| hexagonal | AA, AB, AB′ | 0, 60, 120, 180° | F<sub>0</sub>, F<sub>z</sub> |
-| square | AA, AB, AC | 0, 90, 180° | F<sub>0</sub>, F<sub>z</sub>, F<sub>x</sub>, F<sub>xy</sub> (R90 only) |
-| rectangular | AA, AB<sub>x</sub>, AB<sub>y</sub>, AC | 0, 180° | F<sub>0</sub>, F<sub>z</sub>, F<sub>x</sub> |
-| oblique | AA, AB<sub>x</sub>, AB<sub>y</sub>, AC | 0, 180° | F<sub>0</sub>, F<sub>z</sub> |
+The lattice type and its operations come from the cell shape: rotations R<θ> (clockwise seen from +z) and mirrors M<φ> (mirror line at φ from +x). Shifts are AA, AB, AB′ (hexagonal), AA, AB, AC (square) or AA, AB<sub>x</sub>, AB<sub>y</sub>, AC (rectangular, centered rectangular, oblique). Rotations and mirrors act about the origin of the spglib standard layer-group setting, a highest-symmetry point of the monolayer (the cell origin without spglib). Equivalent bilayers are merged (5 remain for MoS<sub>2</sub>); `STACK_LIST.dat` lists the combinations each one stands for. The interlayer gap is the sum of the vdW radii of the two facing atoms.
 
-Duplicate flip/rotation pairs are skipped, giving 24, 30, 24 and 16 bilayers; rotations are clockwise seen from +z. The interlayer gap is the sum of the vdW radii of the two facing atoms.
-
-**Output:** `<i>_<flip>_<rot>_<stack>/POSCAR` and `STACK_LIST.dat`
+**Output:** `<i>_<flip>_<operation>_<stack>/POSCAR` and `STACK_LIST.dat`
 
 #### `vaspTwist.py`
 **Inspired by:** [CellMatch](https://doi.org/10.1016/j.cpc.2015.08.038) and [vasp-grace-tensorpotential](https://github.com/Asif-Iqbal-Bhatti/vasp-grace-tensorpotential/blob/main/src/vasp_grace/moire.py)
