@@ -19,33 +19,6 @@ This script was developed by Thanasee Thanasarnsurapong.
     exit(0)
 
 
-_ATOMIC_MASS = {
-    'H' : 1.00800, 'He': 4.00260, 'Li': 6.94000, 'Be': 9.01220,
-    'B' : 10.8100, 'C' : 12.0110, 'N' : 14.0070, 'O' : 15.9990,
-    'F' : 18.9984, 'Ne': 20.1797, 'Na': 22.9898, 'Mg': 24.3050,
-    'Al': 26.9815, 'Si': 28.0855, 'P' : 30.9738, 'S' : 32.0600,
-    'Cl': 35.4500, 'Ar': 39.9480, 'K' : 39.0983, 'Ca': 40.0780,
-    'Sc': 44.9559, 'Ti': 47.8670, 'V' : 50.9415, 'Cr': 51.9961,
-    'Mn': 54.9380, 'Fe': 55.8450, 'Co': 58.9332, 'Ni': 58.6934,
-    'Cu': 63.5460, 'Zn': 65.3800, 'Ga': 69.7230, 'Ge': 72.6300,
-    'As': 74.9216, 'Se': 78.9600, 'Br': 79.9040, 'Kr': 83.7980,
-    'Rb': 85.4678, 'Sr': 87.6200, 'Y' : 88.9059, 'Zr': 91.2240,
-    'Nb': 92.9064, 'Mo': 95.9600, 'Tc': 98.0000, 'Ru': 101.070,
-    'Rh': 102.906, 'Pd': 106.420, 'Ag': 107.868, 'Cd': 112.411,
-    'In': 114.818, 'Sn': 118.710, 'Sb': 121.760, 'Te': 127.600,
-    'I' : 126.904, 'Xe': 131.293, 'Cs': 132.905, 'Ba': 137.327,
-    'La': 138.905, 'Ce': 140.116, 'Pr': 140.908, 'Nd': 144.240,
-    'Pm': 145.000, 'Sm': 150.360, 'Eu': 151.964, 'Gd': 157.250,
-    'Tb': 158.925, 'Dy': 162.500, 'Ho': 164.930, 'Er': 167.259,
-    'Tm': 168.934, 'Yb': 173.040, 'Lu': 174.967, 'Hf': 178.490,
-    'Ta': 180.948, 'W' : 183.840, 'Re': 186.207, 'Os': 190.230,
-    'Ir': 192.217, 'Pt': 195.078, 'Au': 196.967, 'Hg': 200.590,
-    'Tl': 204.383, 'Pb': 207.200, 'Bi': 208.980, 'Po': 209.000,
-    'At': 210.000, 'Rn': 222.000, 'Fr': 223.000, 'Ra': 226.000,
-    'Ac': 227.000, 'Th': 232.038, 'Pa': 231.036, 'U' : 238.029,
-}
-
-
 _HEADER_FMT_STR = """ 1.0 Version
 **************************************************
      The number of configurations
@@ -127,36 +100,16 @@ _CONFIGURATION_FMT_STR = """**************************************************
 {stress_offdiag}"""
 
 
-def get_std_atomic_mass(symbol):
-    """
-    Return the standard atomic mass for an element symbol.
-
-    Parameters
-    ----------
-    symbol : str
-        Element symbol, e.g. 'Si', 'Pb'.
-
-    Returns
-    -------
-    float
-        Atomic mass in u. Returns 1.0 if symbol not found (with warning).
-    """
-    mass = _ATOMIC_MASS.get(symbol.strip().capitalize())
-    if mass is None:
-        print("WARNING! Atomic mass not found for '{}', using 1.0".format(symbol))
-        return 1.0
-    return mass
-
-
 def scan_vasprun(xml_path):
     """
-    Read atom species, counts, SYSTEM tag and the number of ionic steps
-    from a vasprun.xml in one streaming pass.
+    Read atom species, counts, masses, SYSTEM tag and the number of ionic
+    steps from a vasprun.xml in one streaming pass.
 
     The file is read with iterparse and every finished top-level element is
     dropped right away, so memory stays small even for multi-GB AIMD files.
     The SYSTEM tag is the first <i name="SYSTEM"> in the file (the INCAR
-    copy), and species come from atominfo/array[@name="atomtypes"].
+    copy), and species and masses (POTCAR POMASS, the values VASP writes to
+    ML_AB) come from atominfo/array[@name="atomtypes"].
 
     A file that ends early (e.g. a job that is still running or was killed)
     is accepted with a WARNING: only the complete <calculation> blocks are
@@ -174,6 +127,8 @@ def scan_vasprun(xml_path):
             Element symbols in VASP order, e.g. ['Si', 'O'].
         counts : list of int
             Number of atoms per element, same order as elements.
+        masses : list of float
+            Atomic mass per element (POMASS), same order as elements.
         system : str
             SYSTEM tag value (truncated to 40 characters).
         nions : int
@@ -186,6 +141,7 @@ def scan_vasprun(xml_path):
     system   = None
     elements = []
     counts   = []
+    masses   = []
     steps    = 0
     found_atominfo = False
     root = None
@@ -206,9 +162,10 @@ def scan_vasprun(xml_path):
                     if atomtypes is not None:
                         for rc in atomtypes.findall('rc'):
                             fields = rc.findall('c')
-                            if len(fields) >= 2:
+                            if len(fields) >= 3:
                                 counts.append(int(fields[0].text.strip()))
                                 elements.append(fields[1].text.strip())
+                                masses.append(float(fields[2].text.strip()))
                 elif elem.tag == 'calculation':
                     steps += 1
 
@@ -229,6 +186,7 @@ def scan_vasprun(xml_path):
     return {
         'elements': elements,
         'counts'  : counts,
+        'masses'  : masses,
         'system'  : system if system is not None else '',
         'nions'   : sum(counts),
         'ntyp'    : len(elements),
@@ -257,7 +215,7 @@ def build_global_meta(info_list, xml_paths):
         max_atoms      : int          — max NIONS across all files
         max_per_type   : int          — max atoms of one element in one file
         ref_energy     : dict         — {element: 0.0}
-        atomic_mass    : dict         — {element: standard mass}
+        atomic_mass    : dict         — {element: POMASS from vasprun.xml}
     """
     # Build union element list (first-seen order) and detect mismatches
     union   = []
@@ -281,6 +239,16 @@ def build_global_meta(info_list, xml_paths):
             '  '.join(union)))
         print("Continuing...")
 
+    # Atomic mass: POMASS from vasprun.xml (first file that has the element)
+    atomic_mass = {}
+    for path, info in zip(xml_paths, info_list):
+        for el, mass in zip(info['elements'], info['masses']):
+            if el not in atomic_mass:
+                atomic_mass[el] = mass
+            elif abs(atomic_mass[el] - mass) > 1e-6:
+                print("WARNING! Mass of {} in {} ({}) differs from {}; using {}.".format(
+                    el, path, mass, atomic_mass[el], atomic_mass[el]))
+
     # Max atoms per system
     max_atoms = max(info['nions'] for info in info_list)
 
@@ -292,7 +260,7 @@ def build_global_meta(info_list, xml_paths):
         'max_atoms'   : max_atoms,
         'max_per_type': max_per_type,
         'ref_energy'  : {el: 0.0 for el in union},
-        'atomic_mass' : {el: get_std_atomic_mass(el) for el in union},
+        'atomic_mass' : atomic_mass,
     }
 
 
@@ -420,8 +388,9 @@ def parse_positions(calc, lat):
 
 def parse_energy(calc):
     """
-    Extract the converged total energy (without entropy) from a <calculation>
-    element. Reads the <energy> child of <calculation>, not the <scstep> ones.
+    Extract the free energy TOTEN (e_fr_energy) from a <calculation> element,
+    the energy VASP writes to ML_AB (forces are its derivatives). Reads the
+    <energy> child of <calculation>, not the <scstep> ones.
 
     Parameters
     ----------
@@ -431,14 +400,14 @@ def parse_energy(calc):
     Returns
     -------
     float
-        Total energy in eV (e_wo_entrp).
+        Free energy TOTEN in eV (e_fr_energy).
     """
     energy = calc.find('energy')
     if energy is not None:
         for item in energy.findall('i'):
-            if item.get('name') == 'e_wo_entrp':
+            if item.get('name') == 'e_fr_energy':
                 return float(item.text.strip())
-    raise ValueError("e_wo_entrp not found in calculation block")
+    raise ValueError("e_fr_energy not found in calculation block")
 
 
 def parse_forces(calc):
