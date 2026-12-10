@@ -94,10 +94,6 @@ def read_elastic_tensor(outcar_file):
     return elastic_coef
 
 
-# Symmetry tolerance (Angstrom) for the 2D layer group
-SYMPREC = 1e-3
-
-
 def get_2d_lattice_type(lattice_matrix, length_tol=1e-4, angle_tol=1e-2):
     """Classify the 2D Bravais lattice from the in-plane cell vectors a and b.
 
@@ -146,7 +142,7 @@ def get_2d_lattice_type(lattice_matrix, length_tol=1e-4, angle_tol=1e-2):
     return 'oblique'
 
 
-def get_2d_symmetry(structure, symprec=SYMPREC):
+def get_2d_symmetry(structure, symprec=1e-3):
     """Find the layer group of a 2D structure (vacuum along c) with spglib.
 
     The lattice type follows from the layer-group number:
@@ -199,7 +195,7 @@ def get_2d_symmetry(structure, symprec=SYMPREC):
     return lattice_type, f"layer group No. {number}, {symbol}"
 
 
-def compute_elastic_2d(structure, elastic_coef, symprec=SYMPREC):
+def compute_elastic_2d(structure, elastic_coef, symprec=1e-3):
     """Extract the 2D elastic tensor from the 3D VASP elastic tensor.
 
     Projects the 3D elastic tensor onto the 2D in-plane subspace by
