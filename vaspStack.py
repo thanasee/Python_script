@@ -323,7 +323,7 @@ def check_elements(elements):
         while True:
             sort_elements = input("Enter the desired element order (separate by space): ").split()
             if len(sort_elements) == 0:
-                print("WARNING! Empty input — using default unique element order.\n")
+                print("WARNING! Empty input — using default unique element order.")
                 return unique_elements.copy()
             if (len(sort_elements) == len(unique_elements) and
                     set(sort_elements) == set(unique_elements)):
@@ -1040,7 +1040,10 @@ def main():
     _, second_positions_cartesian = build_second_layer(monolayer["species"], monolayer["positions_cartesian"])
 
     bilayer_elements = monolayer["elements"] + monolayer["elements"]
-    sort_elements = check_elements(bilayer_elements)
+    # Both layers follow the monolayer order; ask only if the monolayer itself has repeated blocks
+    sort_elements = check_elements(monolayer["elements"])
+    if sort_elements is None:
+        sort_elements = list(dict.fromkeys(monolayer["elements"]))
     lattice_type = get_2d_lattice_type(monolayer["lattice_matrix"])
     print(f"Detected 2D lattice type: {lattice_type}")
     shifts    = get_shift_grid(lattice_type)
