@@ -17,7 +17,6 @@ Usage: vaspMechanics.py <POSCAR input> <OUTCAR input>
 This script calculates Young's modulus and Poisson's Ratio as functions of crystal orientation.
 Output files can plot by Origin Program or plotMechanics.py script. (For 2D)
 Check mechanical stability too.
-This script read POSCAR and OUTCAR files by default.
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
@@ -231,8 +230,8 @@ def symmetrize_elastic_2d(elastic_2d, rotations_2d):
     voigt = {(0, 0): 0, (1, 1): 1, (0, 1): 2, (1, 0): 2}
     tensor = np.zeros((2, 2, 2, 2))
     for (i, j), p in voigt.items():
-        for (k, l), q in voigt.items():
-            tensor[i, j, k, l] = elastic_2d[p, q]
+        for (m, l), q in voigt.items():
+            tensor[i, j, m, l] = elastic_2d[p, q]
 
     average = np.zeros_like(tensor)
     for Q in rotations_2d:
@@ -240,7 +239,7 @@ def symmetrize_elastic_2d(elastic_2d, rotations_2d):
     average /= len(rotations_2d)
 
     pairs = [(0, 0), (1, 1), (0, 1)]
-    return np.array([[average[i, j, k, l] for (k, l) in pairs] for (i, j) in pairs])
+    return np.array([[average[i, j, m, l] for (m, l) in pairs] for (i, j) in pairs])
 
 
 def compute_elastic_2d(structure, elastic_coef, symprec=SYMPREC):
@@ -249,8 +248,9 @@ def compute_elastic_2d(structure, elastic_coef, symprec=SYMPREC):
     Projects the 3D elastic tensor onto the 2D in-plane subspace by
     multiplying by the out-of-plane cell height (factor_2d), converting
     units from GPa to N/m, then averages it over the layer-group operations
-    (see symmetrize_elastic_2d). The same symmetrized tensor is written to
-    Elastic.dat and used for the stability check and E, v, G.
+    (see symmetrize_elastic_2d). C16 and C26 are set to zero unless the
+    lattice is oblique. The same tensor is written to Elastic.dat and used
+    for the stability check and E, v, G.
 
     Parameters
     ----------
@@ -290,6 +290,8 @@ def compute_elastic_2d(structure, elastic_coef, symprec=SYMPREC):
     print(f"This material is {lattice_type} ({description}).")
 
     if rotations_2d is None:
+        if lattice_type != 'oblique':
+            raw_2d[0, 2] = raw_2d[2, 0] = raw_2d[1, 2] = raw_2d[2, 1] = 0.
         return raw_2d, factor_2d, f"{lattice_type} ({description}), not symmetrized"
 
     elastic_2d = symmetrize_elastic_2d(raw_2d, rotations_2d)
@@ -301,6 +303,10 @@ def compute_elastic_2d(structure, elastic_coef, symprec=SYMPREC):
         print(f"WARNING! The symmetrization changed the tensor by more than 1% "
               f"({deviation:.4f} N/m of {scale:.4f} N/m).")
         print("         Check the convergence of the elastic calculation, or lower SYMPREC.")
+
+    # C16 and C26 vanish for every non-oblique lattice
+    if lattice_type != 'oblique':
+        elastic_2d[0, 2] = elastic_2d[2, 0] = elastic_2d[1, 2] = elastic_2d[2, 1] = 0.
 
     return elastic_2d, factor_2d, f"{lattice_type} ({description}), symmetrized"
 
