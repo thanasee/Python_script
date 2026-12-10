@@ -6,7 +6,7 @@ import readline
 import numpy as np
 
 
-def usage(code=0):
+def usage():
     """Print usage information and exit with the given status."""
     print("""
 Usage: ElasticTensor2D.py <mode> [structure file]
@@ -24,14 +24,14 @@ Method:
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
-    exit(code)
+    exit(0)
 
 
 ANGSTROM = 1e-10
 ALL_STRAIN = ['C11', 'C22', 'C11_C22_2C12', 'C66']
 STRAIN_RANGE = np.linspace(-0.02, 0.02, 9)
 ZERO_STRAIN_IDX = len(STRAIN_RANGE) // 2
-# Symmetry tolerance (Å) for the 2D layer group and the tensor symmetrization
+# Symmetry tolerance (Å) for the 2D layer group
 SYMPREC = 1e-3
 METHOD_CHOICES = {'1': ['energy'], 'energy': ['energy'],
                   '2': ['stress'], 'stress': ['stress'],
@@ -474,56 +474,18 @@ def get_2d_lattice_type(lattice_matrix, length_tol=1e-4, angle_tol=1e-2):
     return 'oblique'
 
 
-def symmetrize_elastic_2d(elastic_tensor, rotations_2d):
-    """Average a 2D elastic tensor over the in-plane symmetry operations.
-
-    The Voigt matrix (11, 22, 12 with engineering shear) is expanded to the
-    full tensor C_ijkl, rotated by every operation Q (C'_ijkl = Q_ia Q_jb
-    Q_kc Q_ld C_abcd), averaged and contracted back. Components that the
-    symmetry forbids become exactly zero in the actual Cartesian frame, and
-    symmetry-equal components become equal, whatever the cell orientation.
-
-    Parameters
-    ----------
-    elastic_tensor : np.ndarray (3, 3) — 2D elastic tensor in Voigt notation (N/m)
-    rotations_2d   : list of np.ndarray (2, 2) — in-plane Cartesian rotation blocks
-
-    Returns
-    -------
-    np.ndarray (3, 3) — symmetrized 2D elastic tensor in Voigt notation (N/m)
-    """
-
-    voigt = {(0, 0): 0, (1, 1): 1, (0, 1): 2, (1, 0): 2}
-    tensor = np.zeros((2, 2, 2, 2))
-    for (i, j), p in voigt.items():
-        for (k, l), q in voigt.items():
-            tensor[i, j, k, l] = elastic_tensor[p, q]
-
-    average = np.zeros_like(tensor)
-    for Q in rotations_2d:
-        average += np.einsum('ia,jb,kc,ld,abcd->ijkl', Q, Q, Q, Q, tensor)
-    average /= len(rotations_2d)
-
-    pairs = [(0, 0), (1, 1), (0, 1)]
-    return np.array([[average[i, j, k, l] for (k, l) in pairs] for (i, j) in pairs])
-
-
 def get_2d_symmetry(poscar, symprec=SYMPREC):
     """Find the layer group of the 2D structure (vacuum along c) with spglib.
 
     The lattice type follows from the layer-group number:
         1-7 oblique, 8-48 rectangular (centered if the symbol starts
         with 'c'), 49-64 square, 65-80 hexagonal.
-    The in-plane Cartesian 2x2 block of every operation is kept for the
-    tensor symmetrization. 'coupled' tells whether the symmetry allows
-    non-zero C16 and C26 in the actual Cartesian frame (tested by
-    symmetrizing a generic tensor); only then are the C16/C26 strain sets
-    of the energy-strain method needed.
+    'coupled' is True for oblique cells only: C16
+    and C26 are set to zero for every other lattice type, and the C16/C26
+    strain sets of the energy-strain method are made for oblique cells only.
 
     Without spglib layer-group support, the lattice type comes from the cell
-    shape; C16 and C26 are then taken as allowed for oblique and centered
-    rectangular cells only, which assumes that the mirror lines of
-    rectangular and square cells lie along x and y.
+    shape.
 
     Parameters
     ----------
@@ -535,8 +497,7 @@ def get_2d_symmetry(poscar, symprec=SYMPREC):
     dict with keys:
         lattice_type : str  — 'square', 'rectangular', 'centered_rectangular', 'hexagonal' or 'oblique'
         description  : str  — lattice type and layer group, for the output files
-        rotations_2d : list of np.ndarray (2, 2) or None — in-plane Cartesian rotation blocks
-        coupled      : bool — True if C16, C26 can be non-zero
+        coupled      : bool — True for oblique cells (C16, C26 kept)
     """
 
     lattice_matrix = poscar["lattice_matrix"]
@@ -557,11 +518,10 @@ def get_2d_symmetry(poscar, symprec=SYMPREC):
 
     if dataset is None:
         lattice_type = get_2d_lattice_type(lattice_matrix)
-        print("WARNING! The lattice type is taken from the cell shape and the tensor is not symmetrized.")
+        print("WARNING! The lattice type is taken from the cell shape.")
         return {"lattice_type": lattice_type,
                 "description":  f"{lattice_type} (from cell shape only)",
-                "rotations_2d": None,
-                "coupled":      lattice_type in ('oblique', 'centered_rectangular')}
+                "coupled":      lattice_type == 'oblique'}
 
     number = dataset.number
     symbol = dataset.international.strip()
@@ -574,27 +534,13 @@ def get_2d_symmetry(poscar, symprec=SYMPREC):
     else:
         lattice_type = 'hexagonal'
 
-    # Fractional rotation R acts as f' = R f; in Cartesian (lattice rows) R_cart = L^T R L^-T
-    rotations_2d = [(lattice_matrix.T @ rotation @ np.linalg.inv(lattice_matrix.T))[:2, :2]
-                    for rotation in dataset.rotations]
-
-    generic = np.array([[3.0, 1.1, 0.7], [1.1, 2.3, 0.4], [0.7, 0.4, 1.7]])
-    test = symmetrize_elastic_2d(generic, rotations_2d)
-    coupled = max(np.abs(test[0, 2]), np.abs(test[1, 2])) > 1e-8
-
     return {"lattice_type": lattice_type,
             "description":  f"{lattice_type} (layer group No. {number}, {symbol})",
-            "rotations_2d": rotations_2d,
-            "coupled":      coupled}
+            "coupled":      lattice_type == 'oblique'}
 
 
 def apply_symmetry(elastic_tensor, symmetry):
-    """Impose the layer-group symmetry on a fitted 2D elastic tensor.
-
-    With spglib, the tensor is averaged over the layer-group operations and
-    the largest change is reported (WARNING above 1% of the largest
-    component). Without spglib, C16 and C26 are set to zero when they are not
-    allowed (see get_2d_symmetry()).
+    """Set C16 and C26 of a fitted 2D elastic tensor to zero unless the cell is oblique.
 
     Parameters
     ----------
@@ -603,26 +549,13 @@ def apply_symmetry(elastic_tensor, symmetry):
 
     Returns
     -------
-    np.ndarray (3, 3) — symmetrized elastic tensor in N/m
+    np.ndarray (3, 3) — elastic tensor in N/m
     """
 
-    if symmetry["rotations_2d"] is None:
-        tensor = elastic_tensor.copy()
-        if not symmetry["coupled"]:
-            tensor[0, 2] = tensor[2, 0] = tensor[1, 2] = tensor[2, 1] = 0.
-            print(f"REMIND! C16, C26 set to 0 for the {symmetry['lattice_type']} cell "
-                  "(assumes mirror lines along x and y).")
-        return tensor
-
-    tensor = symmetrize_elastic_2d(elastic_tensor, symmetry["rotations_2d"])
-    deviation = np.max(np.abs(tensor - elastic_tensor))
-    scale = max(np.max(np.abs(elastic_tensor)), 1e-12)
-    print(f"REMIND! The tensor is averaged over {len(symmetry['rotations_2d'])} symmetry operation(s) "
-          f"(largest change {deviation:.4f} N/m).")
-    if deviation > 0.01 * scale:
-        print(f"WARNING! The symmetrization changed the tensor by more than 1% "
-              f"({deviation:.4f} N/m of {scale:.4f} N/m).")
-        print("         Check the convergence of the strain calculations, or lower SYMPREC.")
+    tensor = elastic_tensor.copy()
+    if not symmetry["coupled"]:
+        tensor[0, 2] = tensor[2, 0] = tensor[1, 2] = tensor[2, 1] = 0.
+        print(f"REMIND! C16, C26 set to 0 for the {symmetry['lattice_type']} cell.")
 
     return tensor
 
@@ -631,9 +564,8 @@ def get_strain_types(symmetry, method):
     """Return the list of strain deformation types required for the given crystal system and method.
 
     Energy-strain: four strain types determine C11, C22, C12, and C66. Two
-    mixed strain types are added to resolve C16 and C26 whenever the layer
-    symmetry allows them in the actual Cartesian frame (symmetry["coupled"]),
-    e.g. oblique cells or a centered-rectangular cell given in its rhombic form.
+    mixed strain types are added to resolve C16 and C26 for oblique cells
+    (symmetry["coupled"]).
 
     Stress-strain: the three single-component strain types C11, C22, and C66
     give one column of the elastic tensor each, for every lattice type.
@@ -666,8 +598,8 @@ def build_strain_matrix(strain_type, strain):
         C22           : uniaxial strain along y
         C11_C22_2C12  : biaxial strain (x and y simultaneously)
         C66           : in-plane shear strain
-        C11_C66_2C16  : combined uniaxial-x and shear (when C16 is allowed)
-        C22_C66_2C26  : combined uniaxial-y and shear (when C26 is allowed)
+        C11_C66_2C16  : combined uniaxial-x and shear (oblique cells only)
+        C22_C66_2C26  : combined uniaxial-y and shear (oblique cells only)
 
     The shear components are halved (strain/2) to maintain the engineering
     convention where γ_xy = 2·ε_xy.
@@ -986,14 +918,14 @@ def obtain_elastic_tensor(constants, symmetry):
 
     The independent elastic constants are obtained from the fitted combinations:
         C12 = (C11 + C22 + 2C12  −  C11  −  C22) / 2
-        C16 = (C11 + C66 + 2C16  −  C11  −  C66) / 2   [when allowed by symmetry]
-        C26 = (C22 + C66 + 2C26  −  C22  −  C66) / 2   [when allowed by symmetry]
+        C16 = (C11 + C66 + 2C16  −  C11  −  C66) / 2   [oblique cells only]
+        C26 = (C22 + C66 + 2C26  −  C22  −  C66) / 2   [oblique cells only]
 
     The tensor is assembled as a symmetric 3×3 matrix in Voigt notation:
         | C11  C12  C16 |
         | C12  C22  C26 |
         | C16  C26  C66 |
-    and then averaged over the layer-group operations (apply_symmetry()).
+    and C16, C26 are set to zero unless the cell is oblique (apply_symmetry()).
 
     Parameters
     ----------
@@ -1037,8 +969,8 @@ def obtain_elastic_tensor_stress(constants, symmetry):
         C22 set (εyy = δ) : C12, C22, C26
         C66 set (γxy = δ) : C16, C26, C66
     The raw tensor is symmetrized as (C + Cᵀ)/2 and printed together with the
-    asymmetry of the off-diagonal terms, then averaged over the layer-group
-    operations (apply_symmetry()).
+    asymmetry of the off-diagonal terms; C16 and C26 are then set to zero
+    unless the cell is oblique (apply_symmetry()).
 
     Parameters
     ----------
@@ -1063,7 +995,7 @@ def obtain_elastic_tensor_stress(constants, symmetry):
 
     elastic_tensor = (raw_tensor + raw_tensor.T) * 0.5
 
-    print("\n# Elastic tensor from stress-strain (N/m, (C + C^T)/2, before the layer-group average)\n"
+    print("\n# Elastic tensor from stress-strain (N/m, (C + C^T)/2)\n"
           f"# Cell type: {symmetry['description']}\n"
           f"   {elastic_tensor[0,0]:>11.4f} {elastic_tensor[0,1]:>11.4f} {elastic_tensor[0,2]:>11.4f}\n"
           f"   {elastic_tensor[1,0]:>11.4f} {elastic_tensor[1,1]:>11.4f} {elastic_tensor[1,2]:>11.4f}\n"
@@ -1243,7 +1175,7 @@ def compare_methods(tensors, symmetry):
     """Print and write the elastic constants from both methods side by side.
 
     The relative difference is (stress − energy) / energy in percent. C16 and
-    C26 rows are included only when the symmetry allows them.
+    C26 rows are included for oblique cells only.
 
     Parameters
     ----------
@@ -1350,7 +1282,7 @@ def mode_pre(filepath):
     poscar = read_POSCAR(filepath)
     symmetry = get_2d_symmetry(poscar)
     print(f"\nDetected cell type: {symmetry['description']}")
-    print(f"C16, C26 allowed by symmetry in this cell orientation: {'yes' if symmetry['coupled'] else 'no'}")
+    print(f"C16, C26 computed (oblique cells only): {'yes' if symmetry['coupled'] else 'no'}")
 
     methods = select_method()
     write_METHOD(methods)
@@ -1412,7 +1344,7 @@ def mode_post():
 
     symmetry = get_2d_symmetry(poscar)
     print(f"\nDetected cell type: {symmetry['description']}")
-    print(f"C16, C26 allowed by symmetry in this cell orientation: {'yes' if symmetry['coupled'] else 'no'}")
+    print(f"C16, C26 computed (oblique cells only): {'yes' if symmetry['coupled'] else 'no'}")
 
     methods = read_METHOD()
     if methods is None:
