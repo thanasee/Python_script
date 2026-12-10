@@ -14,6 +14,8 @@ Usage: vaspStack.py <input>
 This script supports VASP5 structure file format (i.e. POSCAR)
 for generated bilayer from input file and also prepared stacking images
 only support monolayer file which has vacuum space in z direction.
+Every flip x lattice operation x shift is built; only symmetry-distinct
+bilayers are written (spglib sets the rotation centre).
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
@@ -518,89 +520,89 @@ def build_second_layer(species, positions_cartesian):
 
 
 def flip_sheet(positions_cartesian, flip_mode):
-    """Reflect atomic positions of the second layer along a chosen axis.
-
-    For the z-axis, reflection is performed through the layer midplane to
-    preserve the interlayer geometry (top layer flipped to bottom orientation).
-    For x and y axes, reflection is through the layer centroid — atoms are
-    wrapped back into [0, 1) by cartesian_to_direct after this function returns.
-
-        'none' : no reflection
-        'z'    : reflect through XY plane at layer midplane (z → 2*mid_z - z)
-                 physically flips the layer upside down without displacing it
-        'x'    : reflect x through the centroid (x → 2*c_x - x)
-        'y'    : reflect y through the centroid (y → 2*c_y - y)
-        'xy'   : reflect x and y through the centroid
+    """Flip the second layer upside down through its midplane (z -> 2*mid_z - z).
 
     Parameters
     ----------
     positions_cartesian : np.ndarray, shape (N, 3) — Cartesian coordinates in Å
-    flip_mode           : str — one of 'none', 'z', 'x', 'y', 'xy'
+    flip_mode           : str — 'none' or 'z'
 
     Returns
     -------
-    new_positions_cartesian : np.ndarray, shape (N, 3) — reflected Cartesian coordinates in Å
+    new_positions_cartesian : np.ndarray, shape (N, 3) — Cartesian coordinates in Å
     """
 
     new_positions_cartesian = positions_cartesian.copy()
-
-    if flip_mode == 'none':
-        pass
-
-    centroid = np.mean(positions_cartesian, axis=0)
-
     if flip_mode == 'z':
-        mid_z = (np.max(positions_cartesian[:, 2]) +
-                 np.min(positions_cartesian[:, 2])) / 2.0
+        mid_z = (np.max(positions_cartesian[:, 2]) + np.min(positions_cartesian[:, 2])) / 2.0
         new_positions_cartesian[:, 2] = 2.0 * mid_z - positions_cartesian[:, 2]
-
-    elif flip_mode == 'x':
-        new_positions_cartesian[:, 0] = 2.0 * centroid[0] - positions_cartesian[:, 0]
-
-    elif flip_mode == 'y':
-        new_positions_cartesian[:, 1] = 2.0 * centroid[1] - positions_cartesian[:, 1]
-
-    elif flip_mode == 'xy':
-        new_positions_cartesian[:, 0] = 2.0 * centroid[0] - positions_cartesian[:, 0]
-        new_positions_cartesian[:, 1] = 2.0 * centroid[1] - positions_cartesian[:, 1]
 
     return new_positions_cartesian
 
 
-def rotate_sheet(positions_cartesian, degree):
-    """Rotate a 2D sheet in-plane around the z-axis passing through its centroid.
+def get_pivot(lattice_matrix, positions_direct, species):
+    """Return the centre for the in-plane operations of the second layer.
 
-    The rotation is applied in Cartesian space around the geometric center of
-    the sheet. The cell itself is not modified; the caller wraps the result
-    back into the cell with cartesian_to_direct.
-
-    Note: meaningful only for angles that preserve the lattice periodicity
-    (e.g. 60°, 120°, 180° for hexagonal; 90°, 180° for square). For arbitrary
-    twist angles use vaspTwist.py instead.
+    The centre is the origin of the spglib standard layer-group setting,
+    a point of highest site symmetry of the monolayer (e.g. an inversion
+    centre or a 3-fold axis), which need not be an atom. Rotating or
+    mirroring about it keeps the layers at high-symmetry registries.
+    Without spglib (or if no layer group is found) the cell origin is used.
 
     Parameters
     ----------
-    positions_cartesian : np.ndarray, shape (N, 3) — Cartesian coordinates in Å
-    degree              : float — rotation angle in degrees (clockwise seen from +z)
+    lattice_matrix   : np.ndarray (3, 3) — lattice vectors in Å
+    positions_direct : np.ndarray (N, 3) — fractional coordinates
+    species          : list[str]         — per-atom element symbols
 
     Returns
     -------
-    rotated : np.ndarray, shape (N, 3) — rotated Cartesian coordinates in Å
+    np.ndarray (3,) — Cartesian centre in Å (z = 0)
     """
 
-    radian = np.radians(degree)
-    cos, sin = np.cos(radian), np.sin(radian)
+    dataset = None
+    try:
+        import spglib
+        numbers = [_ELEMENT_SYMBOLS.index(symbol) + 1 for symbol in species]
+        dataset = spglib.get_symmetry_layerdataset((lattice_matrix, positions_direct, numbers),
+                                                   aperiodic_dir=2, symprec=1e-3)
+    except (ImportError, AttributeError):
+        pass
 
-    rotate_matrix = np.array([[ cos, sin, 0.],
-                              [-sin, cos, 0.],
-                              [  0.,  0., 1.]])
+    if dataset is None:
+        print("WARNING! spglib with layer-group support was not found (or no layer group).")
+        print("         The cell origin is used as the rotation centre; put a symmetry centre of the")
+        print("         monolayer (e.g. an atom on a rotation axis) at the origin.")
+        return np.zeros(3)
 
-    centroid = np.mean(positions_cartesian, axis=0)
-    centroid[2] = 0.0
+    # x_std = P x + p, so the standard origin in input fractional coordinates is -P^-1 p
+    origin = -np.linalg.solve(dataset.transformation_matrix, dataset.origin_shift)
+    pivot = origin @ lattice_matrix
+    pivot[2] = 0.0
+    print(f"Monolayer layer group: No. {dataset.number} {dataset.international.strip()}; "
+          f"rotation centre at ({origin[0] % 1.0:.4f}, {origin[1] % 1.0:.4f}) in a, b")
 
-    rotated  = (positions_cartesian - centroid) @ rotate_matrix.T + centroid
+    return pivot
 
-    return rotated
+
+def apply_operation(positions_cartesian, operation, pivot):
+    """Apply an in-plane point operation about the pivot (z unchanged).
+
+    Parameters
+    ----------
+    positions_cartesian : np.ndarray (N, 3) — Cartesian coordinates in Å
+    operation           : np.ndarray (2, 2) — Cartesian in-plane rotation or mirror
+    pivot               : np.ndarray (3,)   — Cartesian centre in Å
+
+    Returns
+    -------
+    np.ndarray (N, 3) — new Cartesian coordinates in Å
+    """
+
+    new = positions_cartesian.copy()
+    new[:, :2] = (positions_cartesian[:, :2] - pivot[:2]) @ operation.T + pivot[:2]
+
+    return new
 
 
 def unwrap(positions_direct):
@@ -725,41 +727,102 @@ def center_sheet(positions_direct):
     return new % 1.0
 
 
-def get_2d_lattice_type(lattice_matrix):
-    """Classify the 2D Bravais lattice type from the in-plane lattice vectors.
-
-    Compares the in-plane lattice lengths (a, b) and the angle γ between them
-    to identify the crystal system according to the standard 2D classification:
-
-        square      : γ = 90°  and  a = b
-        rectangular : γ = 90°  and  a ≠ b
-        hexagonal   : γ = 60° or 120°  and  a = b
-        oblique     : all other cases
+def reduce_2d(lattice_matrix):
+    """Gauss-reduce the in-plane vectors a, b (|a| <= |b|, |a.b| <= |a|^2/2, a.b >= 0).
 
     Parameters
     ----------
-    lattice_matrix : np.ndarray, shape (3, 3) — row vectors of the lattice in Å
+    lattice_matrix : np.ndarray (3, 3) — lattice vectors in Å
 
     Returns
     -------
-    str : one of 'square', 'rectangular', 'hexagonal', 'oblique'
+    np.ndarray (2, 2) — reduced in-plane vectors (rows), x and y only
     """
 
-    length_a = np.linalg.norm(lattice_matrix[0])
-    length_b = np.linalg.norm(lattice_matrix[1])
-    gamma = np.degrees(np.arccos(np.clip((lattice_matrix[0] @ lattice_matrix[1]) /
-                                         (length_a * length_b), -1., 1.)))
+    a, b = np.array(lattice_matrix[0][:2], float), np.array(lattice_matrix[1][:2], float)
+    while True:
+        if a @ a > b @ b:
+            a, b = b, a
+        m = np.round((a @ b) / (a @ a))
+        if m == 0:
+            break
+        b = b - m * a
+    if a @ b < 0:
+        b = -b
 
-    if np.abs(gamma - 90.) < 1e-5:
-        return 'square' if np.abs(length_a - length_b) < 1e-8 else 'rectangular'
-    elif ((np.abs(gamma - 60.) < 1e-5 or np.abs(gamma - 120.) < 1e-5)
-          and np.abs(length_a - length_b) < 1e-8):
-        return 'hexagonal'
+    return np.array([a, b])
+
+
+def get_lattice_operations(lattice_matrix):
+    """Find the point-group operations of the 2D lattice and the lattice type.
+
+    In the Gauss-reduced basis, every integer matrix M (entries -1, 0, 1,
+    det = +-1) whose new vectors keep |a| and |b| within 1e-8 Å and gamma
+    within 1e-5 degrees maps the lattice onto itself. Its Cartesian form is
+    R = B^T M^T B^-T. The number of operations gives the lattice type:
+    2 oblique, 4 rectangular or centered rectangular, 8 square, 12 hexagonal.
+
+    Labels: R<angle> for rotations (clockwise seen from +z) and M<angle>
+    for mirrors (angle of the mirror line from +x), both in degrees.
+
+    Parameters
+    ----------
+    lattice_matrix : np.ndarray (3, 3) — lattice vectors in Å
+
+    Returns
+    -------
+    operations   : list of (np.ndarray (2, 2), str) — Cartesian operations and labels
+    lattice_type : str — 'oblique', 'rectangular', 'centered_rectangular', 'square' or 'hexagonal'
+    """
+
+    def lengths_angle(vectors):
+        length_a, length_b = np.linalg.norm(vectors[0]), np.linalg.norm(vectors[1])
+        gamma = np.degrees(np.arccos(np.clip(vectors[0] @ vectors[1] / (length_a * length_b), -1., 1.)))
+        return length_a, length_b, gamma
+
+    def angle_label(angle):
+        return f"{angle:.1f}".rstrip('0').rstrip('.')
+
+    basis = reduce_2d(lattice_matrix)
+    length_a, length_b, gamma = lengths_angle(basis)
+
+    rotations, mirrors = [], []
+    for entries in np.ndindex(3, 3, 3, 3):
+        M = np.array(entries).reshape(2, 2) - 1
+        if abs(round(np.linalg.det(M))) != 1:
+            continue
+        new_a, new_b, new_gamma = lengths_angle(M @ basis)
+        if (np.abs(new_a - length_a) >= 1e-8 or np.abs(new_b - length_b) >= 1e-8
+                or np.abs(new_gamma - gamma) >= 1e-5):
+            continue
+        R = basis.T @ M.T @ np.linalg.inv(basis.T)
+        R = np.where(np.abs(R) < 1e-12, 0., R)
+        if np.linalg.det(R) > 0:
+            angle = (-np.degrees(np.arctan2(R[1, 0], R[0, 0]))) % 360.
+            angle = 0. if np.isclose(angle, 360.) else angle
+            rotations.append((angle, R, "R" + angle_label(angle)))
+        else:
+            angle = (np.degrees(np.arctan2(R[1, 0], R[0, 0])) / 2.) % 180.
+            angle = 0. if np.isclose(angle, 180.) else angle
+            mirrors.append((angle, R, "M" + angle_label(angle)))
+
+    operations = [(R, label) for _, R, label in sorted(rotations, key=lambda x: x[0])]
+    operations += [(R, label) for _, R, label in sorted(mirrors, key=lambda x: x[0])]
+
+    n_operations = len(operations)
+    if n_operations == 12:
+        lattice_type = 'hexagonal'
+    elif n_operations == 8:
+        lattice_type = 'square'
+    elif n_operations == 4:
+        lattice_type = 'rectangular' if np.abs(gamma - 90.) < 1e-5 else 'centered_rectangular'
     else:
-        return 'oblique'
+        lattice_type = 'oblique'
+
+    return operations, lattice_type
 
 
-def get_shift_grid(lattice_type):
+def get_shift_grid(lattice_type, lattice_matrix):
     """Return the high-symmetry stacking shift points for the given 2D lattice type.
 
     The shifts correspond to the irreducible high-symmetry points of the
@@ -767,12 +830,14 @@ def get_shift_grid(lattice_type):
 
         square      : AA (0,0),  AB   (1/2,0),    AC       (1/2,1/2)
         rectangular : AA (0,0),  AB_x (1/2,0),    AB_y     (0,1/2),  AC (1/2,1/2)
-        hexagonal   : AA (0,0),  AB   (1/3,2/3),  AB_prime (2/3,1/3)
-        oblique     : AA (0,0),  AB_x (1/2,0),    AB_y     (0,1/2),  AC (1/2,1/2)
+        hexagonal   : AA (0,0),  AB   (1/3,2/3),  AB_prime (2/3,1/3)   [gamma = 120°]
+                      AA (0,0),  AB   (1/3,1/3),  AB_prime (2/3,2/3)   [gamma = 60°]
+        oblique and centered rectangular : as rectangular
 
     Parameters
     ----------
-    lattice_type : str — one of 'square', 'rectangular', 'hexagonal', 'oblique'
+    lattice_type   : str — 'square', 'rectangular', 'centered_rectangular', 'hexagonal' or 'oblique'
+    lattice_matrix : np.ndarray (3, 3) — lattice vectors in Å (sets the hexagonal shifts)
 
     Returns
     -------
@@ -780,6 +845,10 @@ def get_shift_grid(lattice_type):
     """
 
     if lattice_type == "hexagonal":
+        if lattice_matrix[0] @ lattice_matrix[1] > 0:     # gamma = 60°
+            return [(0.0,       0.0,       "AA"),
+                    (1.0 / 3.0, 1.0 / 3.0, "AB"),
+                    (2.0 / 3.0, 2.0 / 3.0, "AB_prime")]
         return [(0.0,       0.0,       "AA"),
                 (1.0 / 3.0, 2.0 / 3.0, "AB"),
                 (2.0 / 3.0, 1.0 / 3.0, "AB_prime")]
@@ -790,141 +859,123 @@ def get_shift_grid(lattice_type):
                 (0.5, 0.5, "AC")]
 
     else:
-        # rectangular or oblique
+        # rectangular, centered rectangular or oblique
         return [(0.0, 0.0, "AA"),
                 (0.5, 0.0, "AB_x"),
                 (0.0, 0.5, "AB_y"),
                 (0.5, 0.5, "AC")]
 
 
-def get_rotation_grid(lattice_type):
-    """Return the high-symmetry in-plane rotation angles for the given 2D lattice type.
+def interlayer_fingerprint(lattice_matrix, positions_cartesian, n_layer):
+    """Sorted nearest other-layer distance of every atom (an isometry invariant).
 
-    The angles correspond to symmetry-distinct rotations of the second layer
-    within the fixed cell. Only rotations that map the lattice onto itself
-    (i.e. preserve periodicity) are included:
-
-        square      : 0°, 90°, 180°
-        rectangular : 0°, 180°
-        hexagonal   : 0°, 60°, 120°, 180°
-        oblique     : 0°, 180°
-
-    A 0° entry corresponds to the unrotated reference stacking.
-    360° is excluded as it is equivalent to 0°.
+    Used only to skip pairs of bilayers that cannot be equivalent before
+    the exact check in is_equivalent().
 
     Parameters
     ----------
-    lattice_type : str — one of 'square', 'rectangular', 'hexagonal', 'oblique'
+    lattice_matrix      : np.ndarray (3, 3)  — lattice vectors in Å
+    positions_cartesian : np.ndarray (2N, 3) — bottom layer first, then top layer
+    n_layer             : int                — atoms per layer (N)
 
     Returns
     -------
-    list of (float, str) — (angle_deg, label) pairs
+    tuple — sorted distances rounded to 1e-3 Å
     """
 
-    if lattice_type == 'hexagonal':
-        return [(0.,   'R0'),
-                (60.,  'R60'),
-                (120., 'R120'),
-                (180., 'R180')]
+    basis = reduce_2d(lattice_matrix)
+    images = np.array([[i, j] for i in (-1, 0, 1) for j in (-1, 0, 1)]) @ basis
+    bottom, top = positions_cartesian[:n_layer], positions_cartesian[n_layer:]
+    distances = []
+    for group, other in ((bottom, top), (top, bottom)):
+        d = other[np.newaxis, :, :] - group[:, np.newaxis, :]
+        f = d[..., :2] @ np.linalg.inv(basis)
+        d[..., :2] = (f - np.round(f)) @ basis
+        d = d[:, :, np.newaxis, :] + np.concatenate([images, np.zeros((len(images), 1))], axis=1)
+        distances.extend(np.linalg.norm(d, axis=3).min(axis=(1, 2)))
 
-    elif lattice_type == 'square':
-        return [(0.,   'R0'),
-                (90.,  'R90'),
-                (180., 'R180')]
-
-    else:
-        # rectangular or oblique
-        return [(0.,   'R0'),
-                (180., 'R180')]
+    return tuple(np.round(np.sort(distances), 3))
 
 
-def get_flip_grid(lattice_type):
-    """Return the mirror/flip configurations for the second layer.
+def is_equivalent(lattice_matrix, positions_x, positions_y, species, operations, tol=1e-4):
+    """Check whether two bilayers are the same structure.
 
-    Selects physically distinct flip operations based on lattice symmetry:
-
-        hexagonal   : none, z
-        square      : none, z, x, xy
-        rectangular : none, z, x, y, xy
-        oblique     : none, z
+    Two bilayers are equivalent if a lattice operation (in-plane, with or
+    without z -> -z) followed by a translation maps every atom of x onto an
+    atom of y of the same element, within tol (Å), modulo in-plane lattice
+    vectors.
 
     Parameters
     ----------
-    lattice_type : str — one of 'square', 'rectangular', 'hexagonal', 'oblique'
+    lattice_matrix         : np.ndarray (3, 3) — lattice vectors in Å
+    positions_x, positions_y : np.ndarray (M, 3) — Cartesian coordinates in Å
+    species                : np.ndarray (M,)   — element symbol per atom (same for both)
+    operations             : list of (np.ndarray (2, 2), str) — from get_lattice_operations()
+    tol                    : float — distance tolerance in Å
 
     Returns
     -------
-    list of (str, str) — (flip_mode, label) pairs
+    bool
     """
 
-    if lattice_type == 'hexagonal':
-        return [('none', 'F0'),
-                ('z',    'Fz')]
+    basis = lattice_matrix[:2, :2]
+    inverse = np.linalg.inv(basis)
+    elements = list(dict.fromkeys(species))
+    anchor_element = min(elements, key=lambda e: np.sum(species == e))
+    anchor = np.where(species == anchor_element)[0][0]
+    targets = np.where(species == anchor_element)[0]
 
-    elif lattice_type == 'square':
-        return [('none', 'F0'),
-                ('z',    'Fz'),
-                ('x',    'Fx'),
-                ('xy',   'Fxy')]
+    for R, _ in operations:
+        for flip in (1., -1.):
+            G = np.block([[R, np.zeros((2, 1))], [np.zeros((1, 2)), np.array([[flip]])]])
+            moved = positions_x @ G.T
+            for j in targets:
+                shifted = moved + (positions_y[j] - moved[anchor])
+                match = True
+                for element in elements:
+                    mask = species == element
+                    d = positions_y[mask][np.newaxis, :, :] - shifted[mask][:, np.newaxis, :]
+                    f = d[..., :2] @ inverse
+                    d[..., :2] = (f - np.round(f)) @ basis
+                    if np.any(np.linalg.norm(d, axis=2).min(axis=1) > tol):
+                        match = False
+                        break
+                if match:
+                    return True
 
-    elif lattice_type == 'rectangular':
-        return [('none', 'F0'),
-                ('z',    'Fz'),
-                ('x',    'Fx'),
-                ('y',    'Fy'),
-                ('xy',   'Fxy')]
-
-    else:
-        # oblique
-        return [('none', 'F0'),
-                ('z',    'Fz')]
+    return False
 
 
-def get_stack_operations(flips, rotations):
-    """Combine flips and rotations and drop pairs that repeat an earlier one.
-
-    A flip followed by a rotation is one point operation on the second layer,
-    and both act about the same in-plane centroid, so two pairs with the same
-    3x3 operation matrix give the same bilayer. For example, Fy R0 equals
-    Fx R180 and Fxy R0 equals F0 R180. Only the first pair of each operation
-    is kept, in flip-then-rotation order.
+def group_equivalent(lattice_matrix, bilayers, species, n_layer, operations):
+    """Group bilayers into sets of equivalent structures, in input order.
 
     Parameters
     ----------
-    flips     : list[tuple[str, str]]   — (flip_mode, label) entries
-    rotations : list[tuple[float, str]] — (angle_deg, label) entries
+    lattice_matrix : np.ndarray (3, 3)        — lattice vectors in Å
+    bilayers       : list of np.ndarray (2N, 3) — Cartesian coordinates, bottom layer first
+    species        : list[str]                — element symbol per atom of the bilayer
+    n_layer        : int                      — atoms per layer (N)
+    operations     : list of (np.ndarray (2, 2), str) — from get_lattice_operations()
 
     Returns
     -------
-    operations : list[tuple[str, str, float, str]] — (flip_mode, flip_label, angle_deg, rot_label)
-    skipped    : list[tuple[str, str]]             — ('<flip>_<rot>', '<flip>_<rot>' it repeats)
+    list of list[int] — indexes into bilayers; the first index of each group is written
     """
 
-    flip_matrix = {'none': np.diag([ 1.,  1.,  1.]),
-                   'z':    np.diag([ 1.,  1., -1.]),
-                   'x':    np.diag([-1.,  1.,  1.]),
-                   'y':    np.diag([ 1., -1.,  1.]),
-                   'xy':   np.diag([-1., -1.,  1.])}
+    species = np.array(species)
+    groups, fingerprints = [], []
+    for index, positions in enumerate(bilayers):
+        fingerprint = interlayer_fingerprint(lattice_matrix, positions, n_layer)
+        for group, group_fingerprint in zip(groups, fingerprints):
+            if (fingerprint == group_fingerprint and
+                    is_equivalent(lattice_matrix, bilayers[group[0]], positions, species, operations)):
+                group.append(index)
+                break
+        else:
+            groups.append([index])
+            fingerprints.append(fingerprint)
 
-    operations, matrices, skipped = [], [], []
-    for flip_mode, flip_label in flips:
-        for degree, rot_label in rotations:
-            radian = np.radians(degree)
-            cos, sin = np.cos(radian), np.sin(radian)
-            # Same rotation as rotate_sheet (column-vector form)
-            rotate_matrix = np.array([[ cos, sin, 0.],
-                                      [-sin, cos, 0.],
-                                      [  0.,  0., 1.]])
-            matrix = rotate_matrix @ flip_matrix[flip_mode]
-            match = next((k for k, m in enumerate(matrices) if np.allclose(m, matrix, atol=1e-8)), None)
-            if match is None:
-                operations.append((flip_mode, flip_label, degree, rot_label))
-                matrices.append(matrix)
-            else:
-                kept = operations[match]
-                skipped.append((f"{flip_label}_{rot_label}", f"{kept[1]}_{kept[3]}"))
-
-    return operations, skipped
+    return groups
 
 
 def shift_sheet(positions_direct, shift_a, shift_b):
@@ -993,41 +1044,34 @@ def build_bilayer(atom_counts, first_positions_direct, second_positions_direct, 
             "flags": new_flags if selective_dynamics else None}
 
 
-def write_stack_list(filepath, operations, shifts, working_dir, place):
-    """Write a summary file listing all generated stacking configurations.
-
-    Records the index, directory path, and the flip, rotation, and shift
-    labels for each generated bilayer configuration. This file serves as
-    a reference for identifying and submitting stacking calculations.
+def write_stack_list(filepath, records, groups, output_dirs):
+    """Write the list of written bilayers and the combinations each one stands for.
 
     Parameters
     ----------
-    filepath    : str                            — path to the output summary file
-    operations  : list[tuple[str, str, float, str]] — (flip_mode, flip_label, angle_deg, rot_label)
-                  entries from get_stack_operations()
-    shifts      : list[tuple[float, float, str]] — (shift_a, shift_b, label) entries
-    working_dir : str                            — directory holding the output folders
-    place       : int                            — zero-padding width of the index
+    filepath    : str                   — path to the output summary file
+    records     : list of tuple         — (flip_label, operation_label, stack_label, shift_a, shift_b)
+    groups      : list of list[int]     — from group_equivalent(); first index is written
+    output_dirs : list[str]             — output folder of each group
     """
 
     with open(filepath, 'w') as o:
-        o.write(f"{'No.':<6}  {'Flip':<6}  {'Rotation':<10}  "
+        o.write(f"{'No.':<6}  {'Flip':<6}  {'Operation':<10}  "
                 f"{'Stack':<10}  {'shift_a':>10}  {'shift_b':>10}  "
                 f"{'Path'}\n")
         o.write("-" * 110 + "\n")
-        i = 1
-        for _, flip_label, _, rot_label in operations:
-            for shift_a, shift_b, stack_label in shifts:
-                output_dir = os.path.join(working_dir,
-                                          f"{str(i).zfill(place)}_{flip_label}_{rot_label}_{stack_label}")
-                o.write(f"{i:<6}  {flip_label:<6}  {rot_label:<10}  "
-                        f"{stack_label:<10}  {shift_a:>10.6f}  {shift_b:>10.6f}  "
-                        f"{output_dir}\n")
-                i += 1
+        for i, (group, output_dir) in enumerate(zip(groups, output_dirs), start=1):
+            flip_label, operation_label, stack_label, shift_a, shift_b = records[group[0]]
+            o.write(f"{i:<6}  {flip_label:<6}  {operation_label:<10}  "
+                    f"{stack_label:<10}  {shift_a:>10.6f}  {shift_b:>10.6f}  "
+                    f"{output_dir}\n")
+            if len(group) > 1:
+                same = ", ".join("_".join(records[k][:3]) for k in group[1:])
+                o.write(f"{'':<8}same as: {same}\n")
 
 
 def main():
-    """Parse argument, build second layer, stack both layers, and write output files"""
+    """Parse argument, build every stacking, keep the distinct ones, and write output files."""
 
     if '-h' in argv or '--help' in argv or len(argv) != 2:
         usage()
@@ -1044,24 +1088,17 @@ def main():
     sort_elements = check_elements(monolayer["elements"])
     if sort_elements is None:
         sort_elements = list(dict.fromkeys(monolayer["elements"]))
-    lattice_type = get_2d_lattice_type(monolayer["lattice_matrix"])
-    print(f"Detected 2D lattice type: {lattice_type}")
-    shifts    = get_shift_grid(lattice_type)
-    rotations = get_rotation_grid(lattice_type)
-    flips     = get_flip_grid(lattice_type)
-    operations, skipped = get_stack_operations(flips, rotations)
-    if skipped:
-        print(f"REMIND! Skipped {len(skipped)} flip/rotation pairs that give the same bilayer as an earlier pair:")
-        print("        " + ", ".join(f"{a} = {b}" for a, b in skipped))
-    # Flips that are left with no rotation are not used
-    flips = [(mode, label) for mode, label in flips if any(op[0] == mode for op in operations)]
-    total = len(operations) * len(shifts)
+
+    operations, lattice_type = get_lattice_operations(monolayer["lattice_matrix"])
+    print(f"Detected 2D lattice type: {lattice_type} ({len(operations)} lattice operations)")
+    pivot  = get_pivot(monolayer["lattice_matrix"], monolayer["positions_direct"], monolayer["species"])
+    shifts = get_shift_grid(lattice_type, monolayer["lattice_matrix"])
+    flips  = [('none', 'F0'), ('z', 'Fz')]
     check_cell_height(monolayer["lattice_matrix"], monolayer["species"], monolayer["positions_cartesian"],
                       second_positions_cartesian, flips)
 
-    place = len(str(total))
-
-    i = 1
+    # Build every flip x operation x shift
+    records, bilayers = [], []
     for flip_mode, flip_label in flips:
         flipped_positions_cartesian = flip_sheet(second_positions_cartesian, flip_mode)
         # Re-set the gap: a z flip can change which atom faces the bottom layer
@@ -1070,36 +1107,43 @@ def main():
         flipped_positions_cartesian[:, 2] += (np.max(monolayer["positions_cartesian"][:, 2]) + interlayer_gap
                                               - np.min(flipped_positions_cartesian[:, 2]))
 
-        for degree, rot_label in [(op[2], op[3]) for op in operations if op[0] == flip_mode]:
-            if np.abs(degree) > 1e-8:
-                rotated_positions_cartesian = rotate_sheet(flipped_positions_cartesian, degree)
-            else:
-                rotated_positions_cartesian = flipped_positions_cartesian.copy()
-            rotated_positions_direct = cartesian_to_direct(monolayer["lattice_matrix"], rotated_positions_cartesian)
+        for operation, operation_label in operations:
+            moved_positions_cartesian = apply_operation(flipped_positions_cartesian, operation, pivot)
+            moved_positions_direct = cartesian_to_direct(monolayer["lattice_matrix"], moved_positions_cartesian)
 
             for shift_a, shift_b, stack_label in shifts:
-                shift_positions_direct = shift_sheet(rotated_positions_direct, shift_a, shift_b)
+                shift_positions_direct = shift_sheet(moved_positions_direct, shift_a, shift_b)
                 bilayer = build_bilayer(monolayer["atom_counts"], monolayer["positions_direct"], shift_positions_direct,
                                         monolayer["species"], monolayer["selective_dynamics"], monolayer["flags"])
-                bilayer_positions_cartesian = direct_to_cartesian(monolayer["lattice_matrix"], bilayer["positions_direct"])
-                mapping = mapping_elements(bilayer_elements, bilayer["atom_counts"], bilayer_positions_cartesian, bilayer["positions_direct"],
-                                           bilayer["species"], monolayer["selective_dynamics"], bilayer["flags"], sort_elements)
-                labels = define_labels(mapping["elements"], mapping["atom_counts"])
-                output_name = f"{str(i).zfill(place)}_{flip_label}_{rot_label}_{stack_label}"
-                output_dir = os.path.join(working_dir, output_name)
-                os.makedirs(output_dir, exist_ok=True)
-                output_path = os.path.join(output_dir, "POSCAR")
-                write_POSCAR(output_path, monolayer["lattice_matrix"], mapping["elements"], mapping["atom_counts"],
-                             mapping["positions_cartesian"], mapping["positions_direct"], monolayer["selective_dynamics"],
-                             mapping["flags"], labels)
-                i += 1
+                records.append((flip_label, operation_label, stack_label, shift_a, shift_b))
+                bilayers.append(bilayer)
 
+    # Keep one bilayer per set of equivalent structures
+    bilayer_species = bilayers[0]["species"]
+    groups = group_equivalent(monolayer["lattice_matrix"],
+                              [direct_to_cartesian(monolayer["lattice_matrix"], b["positions_direct"]) for b in bilayers],
+                              bilayer_species, monolayer["total_atoms"], operations)
 
-    print(f"Written {total} POSCARs Finished!\n")
+    place = len(str(len(groups)))
+    output_dirs = []
+    for i, group in enumerate(groups, start=1):
+        bilayer = bilayers[group[0]]
+        flip_label, operation_label, stack_label = records[group[0]][:3]
+        bilayer_positions_cartesian = direct_to_cartesian(monolayer["lattice_matrix"], bilayer["positions_direct"])
+        mapping = mapping_elements(bilayer_elements, bilayer["atom_counts"], bilayer_positions_cartesian, bilayer["positions_direct"],
+                                   bilayer["species"], monolayer["selective_dynamics"], bilayer["flags"], sort_elements)
+        labels = define_labels(mapping["elements"], mapping["atom_counts"])
+        output_dir = os.path.join(working_dir, f"{str(i).zfill(place)}_{flip_label}_{operation_label}_{stack_label}")
+        os.makedirs(output_dir, exist_ok=True)
+        write_POSCAR(os.path.join(output_dir, "POSCAR"), monolayer["lattice_matrix"], mapping["elements"], mapping["atom_counts"],
+                     mapping["positions_cartesian"], mapping["positions_direct"], monolayer["selective_dynamics"],
+                     mapping["flags"], labels)
+        output_dirs.append(output_dir)
+
+    print(f"Written {len(groups)} distinct POSCARs from {len(bilayers)} flip x operation x shift combinations. Finished!\n")
 
     stack_list = "STACK_LIST.dat"
-    stack_list_path = os.path.join(working_dir, stack_list)
-    write_stack_list(stack_list_path, operations, shifts, working_dir, place)
+    write_stack_list(os.path.join(working_dir, stack_list), records, groups, output_dirs)
     print(f"Stack list written to: {stack_list}\n")
 
 
