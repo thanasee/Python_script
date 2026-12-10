@@ -31,8 +31,6 @@ ANGSTROM = 1e-10
 ALL_STRAIN = ['C11', 'C22', 'C11_C22_2C12', 'C66']
 STRAIN_RANGE = np.linspace(-0.02, 0.02, 9)
 ZERO_STRAIN_IDX = len(STRAIN_RANGE) // 2
-# Symmetry tolerance (Å) for the 2D layer group
-SYMPREC = 1e-3
 METHOD_CHOICES = {'1': ['energy'], 'energy': ['energy'],
                   '2': ['stress'], 'stress': ['stress'],
                   '3': ['energy', 'stress'], 'both': ['energy', 'stress']}
@@ -474,7 +472,7 @@ def get_2d_lattice_type(lattice_matrix, length_tol=1e-4, angle_tol=1e-2):
     return 'oblique'
 
 
-def get_2d_symmetry(poscar, symprec=SYMPREC):
+def get_2d_symmetry(poscar, symprec=1e-3):
     """Find the layer group of the 2D structure (vacuum along c) with spglib.
 
     The lattice type follows from the layer-group number:
