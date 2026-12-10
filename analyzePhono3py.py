@@ -16,8 +16,8 @@ Usage: analyzePhono3py.py <kappa input> <gruneisen input (optional)>
 This script extracts thermal transport properties from a Phono3py kappa HDF5 file.
 Frequency-resolved properties are written for each temperature in T<temperature>K folders.
 
-When no Gruneisen file is given (or it does not exist), the script asks
-whether to run 'phono3py --mesh <mesh> --gruneisen' in the current directory.
+When no Gruneisen file is given, or it does not exist or is on another mesh,
+the script asks whether to run 'phono3py --mesh <mesh> --gruneisen' in the current directory.
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
@@ -1326,14 +1326,22 @@ def main():
         return
 
     # ── Grüneisen parameter ───────────────────────────────────────────────────
-    # An existing Grüneisen file given as the 2nd argument is used directly.
-    # Otherwise the user is asked whether to run phono3py --gruneisen.
-    gruneisen_input_file = None
-    if len(argv) == 3 and os.path.exists(argv[2]):
-        gruneisen_input_file = argv[2]
-    else:
-        if len(argv) == 3:
+    # A Grüneisen file given as the 2nd argument is used if it is on the same
+    # q-point mesh as the kappa file. Otherwise (no file, missing file or another
+    # mesh) the user is asked whether to run phono3py --gruneisen.
+    gruneisen = None
+    if len(argv) == 3:
+        if not os.path.exists(argv[2]):
             print(f"\nWARNING! Gruneisen file '{argv[2]}' does not exist.")
+        else:
+            with h5.File(argv[2], 'r') as g:
+                gruneisen = g["gruneisen"][()]
+            if gruneisen.shape != frequency.shape:
+                print(f"\nWARNING! Gruneisen data shape {gruneisen.shape} in '{argv[2]}' does not match "
+                      f"frequency shape {frequency.shape} (different mesh?).")
+                gruneisen = None
+
+    if gruneisen is None:
         if ask_gruneisen_run(mesh):
             result = subprocess.run(
                 "phono3py --mesh " + " ".join(map(str, mesh)) + " --gruneisen",
@@ -1341,23 +1349,18 @@ def main():
             gruneisen_output_file = 'gruneisen-m' + ''.join(map(str, mesh)) + '.hdf5'
             if result.returncode == 0 and os.path.exists('gruneisen.hdf5'):
                 os.rename('gruneisen.hdf5', gruneisen_output_file)
-                gruneisen_input_file = gruneisen_output_file
+                with h5.File(gruneisen_output_file, 'r') as g:
+                    gruneisen = g["gruneisen"][()]
+                if gruneisen.shape != frequency.shape:
+                    print(f"WARNING! Gruneisen data shape {gruneisen.shape} in '{gruneisen_output_file}' "
+                          f"does not match frequency shape {frequency.shape}. "
+                          "GruneisenVsFrequency output is skipped.")
+                    gruneisen = None
             else:
                 print("WARNING! Gruneisen calculation by phono3py failed. "
                       "GruneisenVsFrequency output is skipped.")
         else:
             print("Gruneisen calculation is skipped. GruneisenVsFrequency output is skipped.")
-
-    gruneisen = None
-    if gruneisen_input_file is not None:
-        with h5.File(gruneisen_input_file, 'r') as g:
-            gruneisen = g["gruneisen"][()]
-        # The Grüneisen file must be on the same q-point mesh as the kappa file
-        if gruneisen.shape != frequency.shape:
-            print(f"WARNING! Gruneisen data shape {gruneisen.shape} does not match "
-                  f"frequency shape {frequency.shape} (different mesh?). "
-                  "GruneisenVsFrequency output is skipped.")
-            gruneisen = None
 
     # ── Derived quantities ────────────────────────────────────────────────────
     sorted_frequency = frequency.flatten()[np.argsort(frequency.flatten())]
