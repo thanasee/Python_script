@@ -256,7 +256,7 @@ def read_CHGCAR(filepath):
                         print("ERROR! The name of species must be a valid element symbol.")
         atom_counts = [int(x) for x in lines[5].split()]
         selective_dynamics = lines[6].lower().startswith('s')
-        position_start = 7
+        position_start = 8 if selective_dynamics else 7
     else:
         # VASP5 format: element symbols present.
         # Strip potential PAW/GGA suffixes such as '_pv' or '/GGA'.
@@ -264,7 +264,7 @@ def read_CHGCAR(filepath):
         elements = [name.split('/')[0].split('_')[0] for name in names]
         atom_counts = [int(x) for x in lines[6].split()]
         selective_dynamics = lines[7].lower().startswith('s')
-        position_start = 8
+        position_start = 9 if selective_dynamics else 8
 
     total_atoms = sum(atom_counts)
     position_stop = position_start + total_atoms
