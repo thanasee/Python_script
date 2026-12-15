@@ -2,701 +2,642 @@
 
 from sys import argv, exit
 import os
+import re
 import readline
 import numpy as np
+import h5py
+from ase import Atoms
+from ase.io import read
 
 
 def usage():
-    """Print usage information and exit."""
+    """Print usage information and exit with the given status."""
     print("""
-Usage: vaspVacuum.py <input> <output>
+Usage: vaspVibration.py <POSCAR input> <input file> [scaling factor]
+       vaspVibration.py <vaspout.h5> [scaling factor]
 
-This script adds or rebuilds vacuum space in a structure file along a
-lattice direction (a, b, or c).
+This script extracts vibrational modes and writes them in XSF format.
+Supports VASP (OUTCAR: Γ modes of the dynamical matrix or phonon dispersion with PHON_NWRITE = -3;
+vaspout.h5: phonon dispersion) and Phonopy (band.yaml/mesh.yaml/qpoints.yaml) outputs with write eigenvectors.
+For a phonon dispersion, <POSCAR input> is the supercell POSCAR of the VASP run.
+With vaspout.h5 the primitive cell is read from the file, so no POSCAR is needed.
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
     exit(0)
 
 
-_ELEMENT_SYMBOLS = [
-    "H",  "He", "Li", "Be", "B",  "C",  "N",  "O",
-    "F",  "Ne", "Na", "Mg", "Al", "Si", "P",  "S",
-    "Cl", "Ar", "K",  "Ca", "Sc", "Ti", "V",  "Cr",
-    "Mn", "Fe", "Co", "Ni", "Cu", "Zn", "Ga", "Ge",
-    "As", "Se", "Br", "Kr", "Rb", "Sr", "Y",  "Zr",
-    "Nb", "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd",
-    "In", "Sn", "Sb", "Te", "I",  "Xe", "Cs", "Ba",
-    "La", "Ce", "Pr", "Nd", "Pm", "Sm", "Eu", "Gd",
-    "Tb", "Dy", "Ho", "Er", "Tm", "Yb", "Lu", "Hf",
-    "Ta", "W",  "Re", "Os", "Ir", "Pt", "Au", "Hg",
-    "Tl", "Pb", "Bi", "Po", "At", "Rn", "Fr", "Ra",
-    "Ac", "Th", "Pa", "U",  "Np", "Pu", "Am", "Cm",
-    "Bk", "Cf", "Es", "Fm", "Md", "No", "Lr", "Rf",
-    "Db", "Sg", "Bh", "Hs", "Mt", "Ds", "Rg", "Cn",
-    "Nh", "Fl", "Mc", "Lv", "Ts", "Og"
-]
-
-
-def read_POSCAR(filepath):
-    """Read a VASP POSCAR file and return its contents as a dictionary.
-
-    Supports both VASP4 (no element line) and VASP5 (with element line) formats,
-    scalar and negative (volume-based) scaling factors, a 3-component scaling
-    vector, Selective Dynamics, and both Direct and Cartesian coordinate modes.
+def parse_scale(text):
+    """Convert the scaling-factor argument to float; print an error and the usage if invalid.
 
     Parameters
     ----------
-    filepath : str
-        Path to the POSCAR file to read.
+    text : str
+        Scaling-factor argument.
 
     Returns
     -------
-    dict with keys:
-        lattice_matrix      : np.ndarray, shape (3, 3)  — lattice vectors in Å
-        elements            : list[str]                 — element symbols
-        atom_counts         : list[int]                 — number of atoms per element
-        total_atoms         : int                       — total number of atoms
-        is_direct           : bool                      — whether Direct coordinates are used
-        positions_cartesian : np.ndarray, shape (N, 3)  — Cartesian coordinates in Å
-        positions_direct    : np.ndarray, shape (N, 3)  — fractional coordinates
-        species             : list[str]                 — element symbol per atom
-        selective_dynamics  : bool                      — whether Selective Dynamics is present
-        flags               : np.ndarray or None        — T/F flags per atom, or None
+    float
     """
-    if not os.path.exists(filepath):
-        print(f"ERROR!\nFile: {filepath} does not exist.")
+
+    try:
+        return float(text)
+    except ValueError:
+        print(f"ERROR! Scaling factor '{text}' is not a number.")
+        usage()
+
+
+def read_structure(poscar_file):
+    """Read atomic structure from a POSCAR file using ASE.
+
+    Parameters
+    ----------
+    poscar_file : str
+        Path to the POSCAR file.
+
+    Returns
+    -------
+    structure : ase.Atoms
+        ASE Atoms object containing the crystal structure.
+    """
+
+    if not os.path.exists(poscar_file):
+        print(f"ERROR!\nFile: {poscar_file} does not exist.")
         exit(1)
 
-    with open(filepath, 'r') as poscar:
-        lines = poscar.readlines()
-
-    # Parse the scaling factor (line 2):
-    # - 1 value  : uniform scalar; negative means target volume in Å**3
-    # - 3 values : per-axis scale applied row-wise to the lattice matrix
-    if len(lines[1].split()) == 1:
-        raw_scale = float(lines[1])
-        raw_lattice_matrix = np.array([[float(x) for x in line.split()]
-                                       for line in lines[2:5]])
-        if raw_scale < 0:
-            volume = np.abs(np.linalg.det(raw_lattice_matrix))
-            scale = np.cbrt(np.abs(raw_scale) / volume)
-        elif raw_scale == 0:
-            print("ERROR! The scaling factor must be not zero.")
-            exit(1)
-        else:
-            scale = raw_scale
-        lattice_matrix = raw_lattice_matrix * scale
-    elif len(lines[1].split()) == 3:
-        scale = np.array(list(map(float, lines[1].split())))
-        lattice_matrix = np.array([[float(x) * scale[i] for i, x in enumerate(line.split())]
-                                   for line in lines[2:5]])
-    else:
-        print("ERROR! The scaling factor must be 1 or 3 components.")
-        exit(1)
-
-    # Detect VASP4 vs VASP5 format by checking whether line 6 starts with a number.
-    # VASP4 has no element-symbol line, so the user is prompted for species names.
-    is_number = lines[5].split()[0].isdecimal()
-    if is_number:
-        # VASP4 format: no element line -> try POTCAR, else prompt user
-        atom_counts = [int(x) for x in lines[5].split()]
-        potcar_path = os.path.join(os.path.dirname(os.path.abspath(filepath)), "POTCAR")
-        elements = read_POTCAR(potcar_path)
-        if elements is None or len(elements) != len(atom_counts):
-            elements = [None] * len(atom_counts)
-            while None in elements:
-                missing = [i for i, e in enumerate(elements) if e is None]
-                names = input(f"Enter the name of species No. {missing[0] + 1:>3}: ").strip().split()
-                for name, idx in zip(names, missing):
-                    if name in _ELEMENT_SYMBOLS:
-                        elements[idx] = name
-                    else:
-                        print("ERROR! The name of species must be a valid element symbol.")
-        selective_dynamics = lines[6].lower().startswith('s')
-        position_start = 8 if selective_dynamics else 7
-    else:
-        # VASP5 format: element symbols present.
-        # Strip potential PAW/GGA suffixes such as '_pv' or '/GGA'.
-        names = lines[5].split()
-        elements = [name.split('/')[0].split('_')[0] for name in names]
-        atom_counts = [int(x) for x in lines[6].split()]
-        selective_dynamics = lines[7].lower().startswith('s')
-        position_start = 9 if selective_dynamics else 8
-
-    # Read atomic positions
-    total_atoms = sum(atom_counts)
-    position_stop = position_start + total_atoms
-    positions = np.array([[float(x) for x in lines[i].split()[:3]]
-                          for i in range(position_start, position_stop)])
-
-    # Build a per-atom species list (e.g. ['Mo', 'Mo', 'S', 'S', 'S'])
-    species = [x for i, x in enumerate(elements)
-               for _ in range(atom_counts[i])]
-
-    # Read Selective Dynamics T/F flags if present
-    flags = None
-    if selective_dynamics:
-        flags = np.array([[x for x in lines[i].split()[3:6]]
-                          for i in range(position_start, position_stop)])
-
-    # Convert coordinates to both Direct and Cartesian representations
-    is_direct = lines[position_start - 1].strip().lower().startswith('d')
-    if is_direct:
-        positions_direct = positions % 1.0
-        positions_cartesian = direct_to_cartesian(lattice_matrix, positions_direct)
-    else:
-        positions_cartesian = positions * scale
-        positions_direct = cartesian_to_direct(lattice_matrix, positions_cartesian)
-
-    return {"lattice_matrix":      lattice_matrix,
-            "elements":            elements,
-            "atom_counts":         atom_counts,
-            "total_atoms":         total_atoms,
-            "is_direct":           is_direct,
-            "positions_cartesian": positions_cartesian,
-            "positions_direct":    positions_direct,
-            "species":             species,
-            "selective_dynamics":  selective_dynamics,
-            "flags":               flags if selective_dynamics else None}
+    return read(poscar_file)
 
 
-def read_POTCAR(filepath):
-    """Read element symbols from a POTCAR file's TITEL lines.
+def choose_qpoint(qpoints, labels, candidates, kind, source):
+    """Remove duplicated candidate q-points and prompt for one if more than one remains.
 
     Parameters
     ----------
-    filepath : str
-        Path to the POTCAR file.
+    qpoints : np.ndarray, shape (n_qpoints, 3)
+        Fractional q-point coordinates.
+    labels : list of str
+        Label of each q-point ('' if none).
+    candidates : list of int
+        Indices of the q-points that can be chosen.
+    kind : str
+        Description of the candidates printed in the menu.
+    source : str
+        Input file name printed in the menu.
 
     Returns
     -------
-    elements : list[str] or None
-        Element symbols in POTCAR order (PAW suffixes stripped), or None
-        if the POTCAR file does not exist.
-    """
-    if not os.path.exists(filepath):
-        elements = None
-        return elements
-
-    with open(filepath, 'r') as f:
-        names = [line.split()[3] for line in f if line.strip().startswith('TITEL')]
-    elements = [name.split('/')[0].split('_')[0] for name in names]
-    return elements
-
-
-def direct_to_cartesian(lattice_matrix, positions_direct):
-    """Convert fractional (Direct) coordinates to Cartesian coordinates.
-
-    Uses the relation:  r_cart = r_direct @ lattice_matrix
-
-    Parameters
-    ----------
-    lattice_matrix    : np.ndarray, shape (3, 3) — row vectors of the lattice in Å
-    positions_direct  : np.ndarray, shape (N, 3) — fractional coordinates
-
-    Returns
-    -------
-    positions_cartesian : np.ndarray, shape (N, 3) — Cartesian coordinates in Å
+    iq : int
+        Index of the chosen q-point.
     """
 
-    positions = positions_direct % 1.0
-    positions_cartesian = positions @ lattice_matrix
+    unique = []
+    for i in candidates:
+        if not any(np.allclose(qpoints[i], qpoints[j], atol=1e-6) for j in unique):
+            unique.append(i)
 
-    return positions_cartesian
+    if len(unique) == 1:
+        return unique[0]
 
-
-def cartesian_to_direct(lattice_matrix, positions_cartesian):
-    """Convert Cartesian coordinates to fractional (Direct) coordinates.
-
-    Uses the relation:  r_direct = r_cart @ lattice_matrix⁻¹
-
-    Parameters
-    ----------
-    lattice_matrix      : np.ndarray, shape (3, 3) — row vectors of the lattice in Å
-    positions_cartesian : np.ndarray, shape (N, 3) — Cartesian coordinates in Å
-
-    Returns
-    -------
-    positions_direct : np.ndarray, shape (N, 3) — fractional coordinates in [0, 1)
-    """
-
-    positions_direct = (positions_cartesian @ np.linalg.inv(lattice_matrix)) % 1.0
-
-    return positions_direct
-
-
-def check_elements(elements):
-    """Check for duplicate element symbols and prompt the user for a canonical order.
-
-    If duplicate symbols are found (e.g. ['Mo', 'S', 'Mo']), the user is asked
-    to specify the desired ordering of the unique species. An empty input accepts
-    the default order (first-occurrence order).
-
-    Parameters
-    ----------
-    elements : list[str] — element symbols as parsed from the POSCAR
-
-    Returns
-    -------
-    list[str] or None
-        The user-specified element order if duplicates were found, else None.
-    """
-
-    unique_elements = list(dict.fromkeys(elements))
-
-    if len(elements) != len(unique_elements):
-        print("\nFound duplicated elements in POSCAR!")
-        print("Unique elements: [" + " ".join(unique_elements) + "]")
-        while True:
-            sort_elements = input("Enter the desired element order (separate by space): ").split()
-            if len(sort_elements) == 0:
-                print("WARNING! Empty input — using default unique element order.")
-                return unique_elements.copy()
-            if (len(sort_elements) == len(unique_elements) and
-                    set(sort_elements) == set(unique_elements)):
-                return sort_elements
-            print("ERROR! The species do not match the unique elements. Try again.")
-    else:
-        return None
-
-
-def mapping_elements(elements, atom_counts, positions_cartesian, positions_direct,
-                     species, selective_dynamics, flags, sort_elements=None):
-    """Re-order atoms so that each element block is contiguous and sorted canonically.
-
-    Groups atomic positions by element symbol, resolves any duplicate element
-    entries via check_elements(), and returns arrays sorted according to the
-    specified (or user-supplied) element order. This is required because some
-    POSCARs interleave atoms of the same species across multiple blocks.
-
-    Parameters
-    ----------
-    elements            : list[str]            — element symbols from POSCAR
-    atom_counts         : list[int]            — atoms per element block
-    positions_cartesian : np.ndarray (N, 3)    — Cartesian coordinates in Å
-    positions_direct    : np.ndarray (N, 3)    — fractional coordinates
-    species             : list[str]            — per-atom element labels
-    selective_dynamics  : bool                 — whether Selective Dynamics is used
-    flags               : np.ndarray or None   — per-atom T/F flags
-    sort_elements       : list[str] or None    — explicit element order (optional)
-
-    Returns
-    -------
-    dict with keys:
-        elements            : list[str]
-        atom_counts         : list[int]
-        positions_cartesian : np.ndarray (N, 3)
-        positions_direct    : np.ndarray (N, 3)
-        species             : list[str]
-        flags               : np.ndarray or None
-    """
-
-    new_elements = elements.copy()
-    new_atom_counts = atom_counts.copy()
-    new_positions_cartesian = positions_cartesian.copy()
-    new_positions_direct = positions_direct.copy()
-    new_species = species.copy()
-    new_flags = flags.copy() if selective_dynamics else None
-
-    # Group positions and flags by element symbol
-    elements_positions_cartesian = {}
-    elements_positions_direct = {}
-    elements_species = {}
-    elements_flags = {} if selective_dynamics else None
-    for idx in range(len(new_species)):
-        element = new_species[idx]
-        elements_positions_cartesian.setdefault(element, []).append(
-            new_positions_cartesian[idx])
-        elements_positions_direct.setdefault(element, []).append(
-            new_positions_direct[idx])
-        elements_species.setdefault(element, []).append(new_species[idx])
-        if selective_dynamics and new_flags is not None:
-            elements_flags.setdefault(element, []).append(new_flags[idx])
-
-    # Resolve canonical element order (prompts user if duplicates exist)
-    if sort_elements is None:
-        sort_elements = check_elements(elements)
-
-    # Rebuild arrays in the resolved order
-    if sort_elements is not None:
-        sort_positions_cartesian = []
-        sort_positions_direct = []
-        sort_species = []
-        sort_flags = [] if selective_dynamics else None
-        sort_atom_counts = []
-        for element in sort_elements:
-            sort_positions_cartesian.extend(elements_positions_cartesian[element])
-            sort_positions_direct.extend(elements_positions_direct[element])
-            sort_species.extend(elements_species[element])
-            if selective_dynamics:
-                sort_flags.extend(elements_flags[element])
-            sort_atom_counts.append(len(elements_positions_direct[element]))
-
-        new_positions_cartesian = np.array(sort_positions_cartesian, dtype=float)
-        new_positions_direct = np.array(sort_positions_direct, dtype=float)
-        new_species = list(sort_species)
-        if selective_dynamics:
-            new_flags = np.array(sort_flags)
-        new_atom_counts = sort_atom_counts
-        new_elements = sort_elements
-
-    return {"elements":           new_elements,
-            "atom_counts":        new_atom_counts,
-            "positions_cartesian": new_positions_cartesian,
-            "positions_direct":   new_positions_direct,
-            "species":            new_species,
-            "flags":              new_flags if selective_dynamics else None}
-
-
-def define_labels(elements, atom_counts):
-    """Generate per-atom labels used as comments in the POSCAR position block.
-
-    Labels take the form '<Symbol><index>' with the index zero-padded to the
-    width of the largest atom count plus one (e.g. 'Mo01', 'S003').
-
-    Parameters
-    ----------
-    elements    : list[str]  — element symbols in canonical order
-    atom_counts : list[int]  — number of atoms per element
-
-    Returns
-    -------
-    labels : list[str] — one label per atom in the same order as the position arrays
-    """
-
-    digits = len(str(max(atom_counts))) + 1
-    labels = [f"{symbol}{str(counter).zfill(digits)}"
-              for symbol, number in zip(elements, atom_counts)
-              for counter in range(1, number + 1)]
-
-    return labels
-
-
-def write_POSCAR(filepath, lattice_matrix, elements, atom_counts, positions_cartesian,
-                 positions_direct, selective_dynamics, flags, labels, direct=True):
-    """Write a VASP5-format POSCAR file with Direct coordinates.
-
-    The scale factor is always written as 1.0 because lattice vectors are
-    already stored in absolute Å units. Atom labels are appended as inline
-    comments after each position line for readability.
-
-    Parameters
-    ----------
-    filepath           : str
-    lattice_matrix     : np.ndarray (3, 3)  — lattice vectors in Å
-    elements           : list[str]          — element symbols in canonical order
-    atom_counts        : list[int]          — atoms per element
-    positions_cartesian: np.ndarray (N, 3)  — Cartesian coordinates in Å
-    positions_direct   : np.ndarray (N, 3)  — fractional coordinates
-    selective_dynamics : bool
-    flags              : np.ndarray or None  — per-atom T/F flags
-    labels             : list[str]          — per-atom comment labels
-    direct             : bool               — True for Direct coordinates, False for Cartesian
-    """
-
-    with open(filepath, 'w') as o:
-        o.write("Generated by vaspVacuum.py\n")
-        o.write(f"   {1.0:.14f}\n")
-        for lattice in lattice_matrix:
-            o.write(f"   {lattice[0]:20.16f}  {lattice[1]:20.16f}  {lattice[2]:20.16f}\n")
-        o.write("   " + "    ".join(elements) + " \n")
-        o.write("     " + "    ".join(map(str, atom_counts)) + "\n")
-        if selective_dynamics:
-            o.write("Selective dynamics\n")
-        o.write("Direct\n" if direct else "Cartesian\n")
-        positions = positions_direct.copy() if direct else positions_cartesian.copy()
-        for i, position in enumerate(positions):
-            o.write(f"{position[0]:20.16f}{position[1]:20.16f}{position[2]:20.16f}")
-            if selective_dynamics:
-                o.write(f"   {flags[i, 0]:s}   {flags[i, 1]:s}   {flags[i, 2]:s}")
-            o.write(f"   {labels[i]:>6s}\n")
-
-
-def unwrap(positions_direct):
-    """Reconstruct a contiguous cluster by unwrapping periodic boundary conditions.
-
-    Along each axis, the largest gap between atoms is taken as the empty space
-    (vacuum, or the space around a small group), and the atoms are made
-    contiguous across it. Works for any thickness smaller than the cell and
-    does not depend on atom order. Atom[0] keeps its original coordinate.
-
-    Parameters
-    ----------
-    positions_direct : np.ndarray (N, 3) — fractional coordinates in [0, 1)
-
-    Returns
-    -------
-    reference : np.ndarray (3,)   — fractional coordinate of atom[0]
-    unwrapped : np.ndarray (N, 3) — unwrapped fractional coordinates
-    """
-
-    reference = np.copy(positions_direct[0])
-    unwrapped = np.empty_like(positions_direct)
-    for i in range(3):
-        frac = positions_direct[:, i] % 1.0
-        order = np.sort(frac)
-        gaps = np.diff(np.append(order, order[0] + 1.0))
-        bottom = order[(np.argmax(gaps) + 1) % len(order)]
-        unwrapped[:, i] = reference[i] + ((frac - bottom) % 1.0 - (frac[0] - bottom) % 1.0)
-
-    return reference, unwrapped
-
-
-def shift_sheet(positions_direct, vacuum):
-    """Shift a 2D sheet so the vacuum direction is centered at 0.5 and the
-    periodic directions start at origin.
-
-    Adapted from vaspShift.py's shift_sheet(): takes the vacuum-direction
-    axis index directly as a parameter instead of prompting for it (that
-    version calls get_direction() internally), since the caller here
-    already knows which axis is being modified.
-
-    Parameters
-    ----------
-    positions_direct : np.ndarray (N, 3) — fractional coordinates
-    vacuum            : int — 0-based axis index of the vacuum direction
-
-    Returns
-    -------
-    np.ndarray (N, 3) — shifted fractional coordinates in [0, 1)
-    """
-
-    reference, unwrapped = unwrap(positions_direct)
-    center = np.mean(unwrapped, axis=0)
-    periodic = [i for i in range(3) if i != vacuum]
-    new = np.copy(unwrapped)
-    new[:, periodic] = unwrapped[:, periodic] - reference[periodic]
-    new[:, vacuum]   = unwrapped[:, vacuum] - center[vacuum] + 0.5
-
-    return new % 1.0
-
-
-def get_direction(prompt):
-    """Prompt the user to select a lattice direction (a, b, or c).
-
-    Parameters
-    ----------
-    prompt : str — label describing the direction role (e.g. 'extend', 'vacuum')
-
-    Returns
-    -------
-    idx : int — 0-based axis index (0=a, 1=b, 2=c)
-    """
-
-    print(f"""
-Input the direction index of {prompt} direction (1 to 3):
-1) a direction
-2) b direction
-3) c direction""")
+    print(f"\nFound {len(unique)} {kind} in {source}:")
+    for n, i in enumerate(unique, start=1):
+        q = qpoints[i]
+        print(f"  {n:>3d}) {labels[i]:<8s} [{q[0]:10.6f}{q[1]:10.6f}{q[2]:10.6f} ]")
     while True:
         try:
-            idx = int(input()) - 1
-            if 0 <= idx < 3:
-                return idx
-            print("ERROR! Directions must be between 1 and 3. Try again.")
+            choice = int(input(f"Enter the q-point index (1 to {len(unique)}): ")) - 1
+            if 0 <= choice < len(unique):
+                return unique[choice]
+            print("ERROR! Index out of range. Try again.")
         except ValueError:
             print("ERROR! Must enter a number. Try again.")
 
 
-def get_vacuum(prompt):
-    """Prompt for a non-negative vacuum thickness, in Å.
+def real_modes(eigenvectors, masses):
+    """Remove the global phase of each mode, keep the real part, and divide by sqrt(m).
+
+    The sign of each mode is kept, so real eigenvectors are unchanged.
 
     Parameters
     ----------
-    prompt : str — text shown to the user
+    eigenvectors : np.ndarray, shape (n_bands, n_atoms, 3), complex
+        Mass-weighted eigenvectors at one q-point.
+    masses : np.ndarray, shape (n_atoms,)
+        Atomic masses.
 
     Returns
     -------
-    float — the entered thickness
-    """
-    while True:
-        try:
-            vacuum = float(input(prompt).strip())
-            if vacuum < 0:
-                print("ERROR! Vacuum thickness must not be negative.")
-                continue
-            return vacuum
-        except ValueError:
-            print("ERROR! Enter a numeric value.")
-
-
-def add_vacuum(lattice_matrix, positions_direct):
-    """Grow the cell along a lattice vector, adding vacuum on top of any
-    that already exists.
-
-    The chosen vector's own length grows by the entered thickness; its
-    direction is preserved and the other two vectors are untouched. Valid
-    for any cell, orthogonal or not. The structure is shifted with
-    shift_sheet() before and after the lattice change, so a slab split
-    across the periodic boundary is resolved and the vacuum ends up
-    centered in the new cell.
-
-    Parameters
-    ----------
-    lattice_matrix : np.ndarray, shape (3, 3)
-        Lattice vectors in Å.
-    positions_direct : np.ndarray, shape (N, 3)
-        Fractional coordinates.
-
-    Returns
-    -------
-    dict with keys:
-        direction        : str                        — direction letter modified ('a', 'b', or 'c')
-        mode             : str                        — always "add"
-        vacuum           : float                      — thickness added, in Å
-        lattice_matrix   : np.ndarray, shape (3, 3)   — new lattice matrix
-        positions_direct : np.ndarray, shape (N, 3)   — new fractional coordinates
-    """
-    axis = get_direction("vacuum")
-    direction = "abc"[axis]
-    vacuum = get_vacuum("Vacuum to add (Å): ")
-    unit_vector = lattice_matrix[axis] / np.linalg.norm(lattice_matrix[axis])
-    new_length = np.linalg.norm(lattice_matrix[axis]) + vacuum
-
-    shift_positions_direct = shift_sheet(positions_direct, axis)
-    shift_positions_cartesian = direct_to_cartesian(lattice_matrix, shift_positions_direct)
-
-    new_lattice_matrix = lattice_matrix.copy()
-    new_lattice_matrix[axis] = unit_vector * new_length
-
-    added_positions_direct = cartesian_to_direct(new_lattice_matrix, shift_positions_cartesian)
-    new_positions_direct = shift_sheet(added_positions_direct, axis)
-
-    return {"direction":         direction,
-            "mode":              "add",
-            "vacuum":            vacuum,
-            "lattice_matrix":    new_lattice_matrix,
-            "positions_direct":  new_positions_direct}
-
-
-def rebuild_vacuum(lattice_matrix, positions_direct):
-    """Reset the vacuum along a lattice vector to a specific total thickness,
-    discarding whatever vacuum already exists.
-
-    Shifts first with shift_sheet() so the slab's true thickness can be
-    measured cleanly under the OLD lattice (resolving any split across the
-    periodic boundary). Thickness and vacuum are measured along the normal
-    of the plane spanned by the other two vectors, so the entered value is
-    the perpendicular vacuum even for a tilted vector; the vector keeps its
-    direction and is resized until its height along that normal equals
-    slab thickness plus the entered vacuum.
-
-    Parameters
-    ----------
-    lattice_matrix : np.ndarray, shape (3, 3)
-        Lattice vectors in Å.
-    positions_direct : np.ndarray, shape (N, 3)
-        Fractional coordinates.
-
-    Returns
-    -------
-    dict with keys:
-        direction        : str                        — direction letter modified ('a', 'b', or 'c')
-        mode             : str                        — always "rebuild"
-        vacuum           : float                      — total perpendicular vacuum entered, in Å
-        lattice_matrix   : np.ndarray, shape (3, 3)   — new lattice matrix
-        positions_direct : np.ndarray, shape (N, 3)   — new fractional coordinates
-    """
-    axis = get_direction("vacuum")
-    direction = "abc"[axis]
-    vacuum = get_vacuum("Total vacuum (Å): ")
-    unit_vector = lattice_matrix[axis] / np.linalg.norm(lattice_matrix[axis])
-    periodic = [i for i in range(3) if i != axis]
-    normal = np.cross(lattice_matrix[periodic[0]], lattice_matrix[periodic[1]])
-    normal *= np.sign(normal @ unit_vector) / np.linalg.norm(normal)
-
-    shift_positions_direct = shift_sheet(positions_direct, axis)
-    shift_positions_cartesian = direct_to_cartesian(lattice_matrix, shift_positions_direct)
-    rebuilt_length = shift_positions_cartesian @ normal
-    thickness = rebuilt_length.max() - rebuilt_length.min()
-
-    # The vacuum must stay the largest gap along this direction; otherwise the
-    # slab and every later unwrap would treat an inner layer spacing as vacuum
-    if thickness + vacuum < 1e-6:
-        print("ERROR! Slab thickness and vacuum are both zero; the cell would have no height.")
-        exit(1)
-    layer_spacing = np.max(np.diff(np.sort(rebuilt_length)), initial=0.0)
-    if vacuum <= layer_spacing + 1e-4:
-        print(f"WARNING! Vacuum of {vacuum:.4f} Å is not larger than the largest layer spacing "
-              f"inside the slab ({layer_spacing:.4f} Å).")
-        print("         The structure stays periodic and correct, but the slab is drawn split")
-        print("         across the cell boundary, and scripts that look for the vacuum")
-        print("         (e.g. vaspShift.py, vaspVacuum.py) will take that layer spacing as the vacuum.")
-
-    new_length = (thickness + vacuum) / (unit_vector @ normal)
-
-    new_lattice_matrix = lattice_matrix.copy()
-    new_lattice_matrix[axis] = unit_vector * new_length
-
-    rebuilt_positions_direct = cartesian_to_direct(new_lattice_matrix, shift_positions_cartesian)
-    new_positions_direct = shift_sheet(rebuilt_positions_direct, axis)
-
-    return {"direction":         direction,
-            "mode":              "rebuild",
-            "vacuum":            vacuum,
-            "lattice_matrix":    new_lattice_matrix,
-            "positions_direct":  new_positions_direct}
-
-
-def modify_vacuum(lattice_matrix, positions_direct):
-    """Prompt the user to select a vacuum-modification mode and apply it.
-
-    Modes
-    -----
-    1 — Add vacuum     : add_vacuum()
-    2 — Rebuild vacuum : rebuild_vacuum()
-
-    Parameters
-    ----------
-    lattice_matrix   : np.ndarray, shape (3, 3) — lattice vectors in Å
-    positions_direct : np.ndarray, shape (N, 3) — fractional coordinates
-
-    Returns
-    -------
-    dict with keys "direction", "mode", "vacuum", "lattice_matrix", "positions_direct"
+    modes : np.ndarray, shape (n_bands, n_atoms, 3)
+        Mass-unweighted real displacement vectors.
     """
 
-    print("""
-Choices of vacuum modification
-  1) Add vacuum
-  2) Rebuild vacuum""")
-
-    dispatch = {
-        '1': lambda: add_vacuum(lattice_matrix, positions_direct),
-        '2': lambda: rebuild_vacuum(lattice_matrix, positions_direct),
-    }
-
-    while True:
-        mode = input("Enter choice: ")
-        if mode in dispatch:
-            return dispatch[mode]()
-        elif mode.isdigit():
-            print("ERROR! Must choose type of modification")
+    eigenvectors = eigenvectors.copy()
+    for b in range(len(eigenvectors)):
+        z = eigenvectors[b].flat[np.abs(eigenvectors[b]).argmax()]
+        # Phase in [-π/2, π/2) keeps the sign of real eigenvectors; a (nearly) purely imaginary
+        # component is rotated to positive real, so a rounded -0/+0 real part cannot flip the sign
+        if abs(z.real) < 1e-4 * abs(z):
+            theta = np.sign(z.imag) * np.pi / 2
         else:
-            print("ERROR! Choose again")
+            theta = (np.angle(z) + np.pi / 2) % np.pi - np.pi / 2
+        eigenvectors[b] *= np.exp(-1j * theta)
+
+    if np.abs(eigenvectors.imag).max() > 1e-4:
+        print("WARNING! Eigenvectors at this q-point are complex. Only the real part is written.")
+
+    return eigenvectors.real / np.sqrt(masses[None, :, None])
+
+
+def dispersion_modes(cell, symbols, positions_direct, qpoints, eigenvectors, qpoints_file, source):
+    """Choose a q-point of a VASP phonon dispersion and convert its eigenvectors to displacements.
+
+    Candidate q-points are the start and end of the path, both ends of each
+    segment, and every point where the path changes direction. Labels are
+    read from a line-mode QPOINTS file if present. VASP eigenvectors refer to
+    the cell in which each ion is stored, so ions outside [0, 1) are wrapped
+    and their components multiplied by exp(-2πi q·n).
+
+    Parameters
+    ----------
+    cell : np.ndarray, shape (3, 3)
+        Primitive lattice vectors (Å).
+    symbols : list of str
+        Element symbol of each primitive-cell ion.
+    positions_direct : np.ndarray, shape (n_atoms, 3)
+        Fractional positions of the primitive-cell ions as stored by VASP.
+    qpoints : np.ndarray, shape (n_qpoints, 3)
+        Fractional q-point coordinates.
+    eigenvectors : np.ndarray, shape (n_qpoints, n_bands, n_atoms, 3), complex
+        Mass-weighted eigenvectors.
+    qpoints_file : str
+        Path to the QPOINTS file used for labels.
+    source : str
+        Input file name printed in the menu.
+
+    Returns
+    -------
+    structure : ase.Atoms
+        Primitive cell with wrapped positions.
+    modes : np.ndarray, shape (n_bands, n_atoms, 3)
+        Mass-unweighted real displacement vectors at the chosen q-point.
+    """
+
+    nq = len(qpoints)
+    steps = np.diff(qpoints, axis=0)
+    norms = np.linalg.norm(steps, axis=1)
+    candidates = {0, nq - 1}
+    for i in range(1, nq - 1):
+        if (norms[i - 1] < 1e-6 or norms[i] < 1e-6 or
+                not np.allclose(steps[i - 1] / norms[i - 1], steps[i] / norms[i], atol=1e-3)):
+            candidates.add(i)
+    candidates = sorted(candidates)
+
+    labels = [''] * nq
+    if os.path.exists(qpoints_file):
+        with open(qpoints_file, 'r') as f:
+            lines = f.readlines()
+        if (len(lines) > 4 and lines[2].strip().lower().startswith('l')
+                and not lines[3].strip().lower().startswith(('c', 'k'))):
+            for line in lines[4:]:
+                tokens = line.split()
+                if len(tokens) < 4:
+                    continue
+                try:
+                    coordinate = np.array([float(x) for x in tokens[:3]])
+                except ValueError:
+                    continue
+                label = ' '.join(tokens[3:]).lstrip('!').strip()
+                for i in range(nq):
+                    if np.allclose(qpoints[i], coordinate, atol=1e-4):
+                        labels[i] = label
+
+    kind = "q-points" if len(candidates) == nq else "high-symmetry q-points"
+    iq = choose_qpoint(qpoints, labels, candidates, kind, source)
+
+    shift = np.floor(positions_direct)
+    structure = Atoms(symbols, scaled_positions=positions_direct - shift, cell=cell, pbc=True)
+    phase = np.exp(-2j * np.pi * shift @ qpoints[iq])
+    modes = real_modes(eigenvectors[iq] * phase[None, :, None], structure.get_masses())
+
+    return structure, modes
+
+
+def read_modes_outcar(outcar_file, structure):
+    """Read vibrational modes from a VASP OUTCAR file.
+
+    Reads the 'Eigenvectors and eigenvalues of the dynamical matrix' block
+    (Γ modes of the POSCAR cell) and/or the phonon dispersion section
+    (LPHON_DISPERSION with PHON_NWRITE = -3). If both are present, the user
+    is prompted to choose one. The 'Eigenvectors after division by SQRT(mass)'
+    block (NWRITE = 3) is not read.
+
+    Parameters
+    ----------
+    outcar_file : str
+        Path to the OUTCAR file.
+    structure : ase.Atoms
+        Structure of the VASP run (supercell for a phonon dispersion).
+
+    Returns
+    -------
+    structure : ase.Atoms
+        Structure of the modes (primitive cell for a phonon dispersion).
+    modes : np.ndarray, shape (n_modes, n_atoms, 3)
+        Mass-unweighted Cartesian displacement vectors for each mode.
+    ascending : bool
+        True if the modes are in ascending frequency order (phonon dispersion),
+        False for descending order (Γ block).
+    """
+
+    if not os.path.exists(outcar_file):
+        print(f"ERROR!\nFile: {outcar_file} does not exist.")
+        exit(1)
+
+    with open(outcar_file, 'r') as f:
+        outcar_lines = f.readlines()
+
+    total_ions = None
+    for line in outcar_lines:
+        if 'NIONS =' in line:
+            total_ions = int(line.split()[-1])
+            break
+
+    if total_ions is None:
+        print("ERROR!\n'NIONS' not found in OUTCAR.")
+        exit(1)
+
+    if total_ions != len(structure):
+        print("ERROR!\nShape mismatch between eigenvectors and atomic positions.")
+        exit(1)
+
+    index_start = None
+    index_phonons = None
+    index_primitive = None
+    for i, line in enumerate(outcar_lines):
+        if 'Eigenvectors and eigenvalues of the dynamical matrix' in line:
+            index_start = i + 2
+        elif line.strip() == 'Phonons':
+            index_phonons = i
+        elif line.strip() == 'Primitive cell':
+            index_primitive = i
+
+    # Phonon dispersion: one block per q-point; eigenvectors (PHON_NWRITE = -3) are written as
+    # 3N rows (ion-major x, y, z) of n_bands complex numbers 're +imi'
+    qpoints = []
+    eigenvectors = []
+    if index_phonons is not None:
+        complex_pattern = re.compile(r'([-+]?\d+\.\d+(?:[eE][-+]?\d+)?)\s*([-+]\d+\.\d+(?:[eE][-+]?\d+)?)i')
+        i = index_phonons + 1
+        while i < len(outcar_lines):
+            stripped = outcar_lines[i].strip()
+            if stripped.startswith('q-point No.'):
+                qpoints.append([float(x) for x in outcar_lines[i + 1].split()[1:4]])
+                i += 2
+            elif stripped == 'eigenvectors':
+                values = []
+                i += 1
+                while i < len(outcar_lines):
+                    stripped = outcar_lines[i].strip()
+                    if not stripped or stripped.startswith('q-point No.') or set(stripped) <= set('-'):
+                        break
+                    values.extend(complex(float(a), float(b)) for a, b in complex_pattern.findall(outcar_lines[i]))
+                    i += 1
+                eigenvectors.append(values)
+            elif stripped and set(stripped) <= set('-'):
+                break
+            else:
+                i += 1
+
+    use_dispersion = False
+    if index_phonons is not None and len(eigenvectors) == 0:
+        print("WARNING! Phonon dispersion in OUTCAR has no eigenvectors (needs PHON_NWRITE = -3 or vaspout.h5).")
+    elif index_phonons is not None:
+        if index_start is None:
+            use_dispersion = True
+        else:
+            print("""
+Found both Γ modes and phonon dispersion in OUTCAR
+  1) Γ modes of the dynamical matrix (POSCAR cell)
+  2) Phonon dispersion (primitive cell)""")
+            while True:
+                choice = input("Enter choice: ").strip()
+                if choice in ('1', '2'):
+                    use_dispersion = choice == '2'
+                    break
+                print("ERROR! Must choose 1 or 2. Try again.")
+
+    if use_dispersion:
+        if index_primitive is None:
+            print("ERROR!\nPrimitive cell not found in OUTCAR.")
+            exit(1)
+
+        lattice = None
+        index_positions = None
+        ion_index = []
+        for i in range(index_primitive, len(outcar_lines)):
+            line = outcar_lines[i]
+            if 'direct lattice vectors' in line and lattice is None:
+                lattice = np.array([[float(x) for x in outcar_lines[i + k].split()[:3]] for k in (1, 2, 3)])
+            elif 'position of ions in fractional coordinates' in line:
+                index_positions = i + 1
+            elif 'ion indices of the primitive-cell ions' in line:
+                for row in outcar_lines[i + 2:]:
+                    tokens = row.split()
+                    if len(tokens) != 2 or not all(t.isdigit() for t in tokens):
+                        break
+                    ion_index.append(int(tokens[1]))
+                break
+
+        if lattice is None or index_positions is None or len(ion_index) == 0:
+            print("ERROR!\nPrimitive cell not found in OUTCAR.")
+            exit(1)
+
+        natoms = len(ion_index)
+        positions = np.array([[float(x) for x in outcar_lines[index_positions + k].split()[:3]]
+                              for k in range(natoms)])
+        symbols = [structure.get_chemical_symbols()[k - 1] for k in ion_index]
+
+        nq = len(qpoints)
+        sizes = {len(v) for v in eigenvectors}
+        if len(eigenvectors) != nq or len(sizes) != 1 or sizes.pop() % (3 * natoms) != 0:
+            print("ERROR!\nUnexpected eigenvector layout in the OUTCAR phonon dispersion.")
+            exit(1)
+        nbands = len(eigenvectors[0]) // (3 * natoms)
+        eigenvectors = (np.array(eigenvectors).reshape(nq, 3 * natoms, nbands)
+                        .transpose(0, 2, 1).reshape(nq, nbands, natoms, 3))
+
+        qpoints_file = os.path.join(os.path.dirname(os.path.abspath(outcar_file)), 'QPOINTS')
+        structure, modes = dispersion_modes(lattice, symbols, positions, np.array(qpoints),
+                                            eigenvectors, qpoints_file, outcar_file)
+        return structure, modes, True
+
+    if index_start is None:
+        print("ERROR!\nEigenvector block not found in OUTCAR.")
+        exit(1)
+
+    # Read mode by mode: 'f  =' or 'f/i=' line, 'X Y Z dx dy dz' line, one line per ion.
+    # Stops at the first other non-empty line (e.g. 'Eigenvectors after division by SQRT(mass)').
+    modes = []
+    i = index_start
+    while i < len(outcar_lines):
+        line = outcar_lines[i]
+        if '2PiTHz' in line and ('f  =' in line or 'f/i=' in line):
+            modes.append([row.split()[3:6] for row in outcar_lines[i + 2:i + 2 + total_ions]])
+            i += 2 + total_ions
+        elif line.strip() == '':
+            i += 1
+        else:
+            break
+
+    if len(modes) == 0:
+        print("ERROR!\nEigenvector block not found in OUTCAR.")
+        exit(1)
+
+    # Mass-unweight: OUTCAR stores mass-weighted eigenvectors; divide by sqrt(m)
+    modes = np.array(modes, dtype=float) / np.sqrt(structure.get_masses()[None, :, None])
+
+    return structure, modes, False
+
+
+def read_modes_h5(h5_file):
+    """Read the phonon dispersion (LPHON_DISPERSION) from a VASP vaspout.h5 file.
+
+    Parameters
+    ----------
+    h5_file : str
+        Path to the vaspout.h5 file.
+
+    Returns
+    -------
+    structure : ase.Atoms
+        Primitive cell with wrapped positions.
+    modes : np.ndarray, shape (n_bands, n_atoms, 3)
+        Mass-unweighted real displacement vectors at the chosen q-point.
+    """
+
+    if not os.path.exists(h5_file):
+        print(f"ERROR!\nFile: {h5_file} does not exist.")
+        exit(1)
+
+    with h5py.File(h5_file, 'r') as f:
+        if 'results/phonons/eigenvectors' not in f:
+            print("ERROR!\nNo phonon dispersion (LPHON_DISPERSION) found in vaspout.h5.")
+            exit(1)
+        group = f['results/phonons']
+        raw = group['eigenvectors'][()]
+        qpoints = group['qpoint_coords'][()]
+        cell = group['primitive/lattice_vectors'][()] * group['primitive/scale'][()]
+        positions = group['primitive/position_ions'][()]
+        types = [t.decode() if isinstance(t, bytes) else str(t) for t in group['primitive/ion_types'][()]]
+        counts = group['primitive/number_ion_types'][()]
+
+    # eigenvectors: (q-point, band, ion, xyz, real/imaginary)
+    eigenvectors = raw[..., 0] + 1j * raw[..., 1]
+    symbols = [t.strip() for t, c in zip(types, counts) for _ in range(int(c))]
+
+    qpoints_file = os.path.join(os.path.dirname(os.path.abspath(h5_file)), 'QPOINTS')
+    return dispersion_modes(cell, symbols, positions, qpoints, eigenvectors, qpoints_file, h5_file)
+
+
+def read_modes_phonopy(yaml_file, structure):
+    """Read vibrational frequencies and eigenvectors from a Phonopy YAML file.
+
+    Parses band.yaml, mesh.yaml, or qpoints.yaml by string splitting.
+    Candidate q-points are the segment end points for band.yaml (with
+    'segment_nqpoint') or all q-points otherwise, with duplicated
+    q-positions removed. If more than one candidate remains, the user is
+    prompted to choose one. The Bloch phase exp(2πi q·r) is applied and
+    the global phase of each mode is removed before the real part is
+    kept; a warning is printed if the imaginary part is not negligible.
+
+    Parameters
+    ----------
+    yaml_file : str
+        Path to the Phonopy YAML file.
+    structure : ase.Atoms
+        ASE Atoms object, used to obtain atomic masses for mass-unweighting.
+
+    Returns
+    -------
+    frequency : np.ndarray, shape (n_bands,)
+        Phonon frequencies at the chosen q-point (THz).
+    modes : np.ndarray, shape (n_bands, n_atoms, 3)
+        Mass-unweighted real part of eigenvectors at the chosen q-point.
+    """
+
+    if not os.path.exists(yaml_file):
+        print(f"ERROR!\nFile: {yaml_file} does not exist.")
+        exit(1)
+
+    with open(yaml_file, 'r') as f:
+        content = f.read()
+
+    if 'phonon:' not in content:
+        print("ERROR!\nNo q-point data found in YAML file.")
+        exit(1)
+
+    header, body = content.split('phonon:', 1)
+    q_points = body.split('q-position:')[1:]
+
+    if len(q_points) == 0:
+        print("ERROR!\nNo q-point data found in YAML file.")
+        exit(1)
+
+    # q-position and optional label of each q-point
+    positions = []
+    labels = []
+    for qp in q_points:
+        positions.append(np.array([float(x) for x in qp.split(']')[0].strip(' [').split(',')]))
+        label = ''
+        for line in qp.split('band:')[0].splitlines():
+            if line.strip().startswith('label:'):
+                label = line.split(':', 1)[1].strip().strip('\'"')
+        labels.append(label)
+
+    # Segment end points of band.yaml are the high-symmetry q-points
+    segments = []
+    if 'segment_nqpoint:' in header:
+        for line in header.split('segment_nqpoint:')[1].splitlines()[1:]:
+            if not line.strip().startswith('-'):
+                break
+            segments.append(int(line.split('-')[1]))
+    is_band = len(segments) > 0 and sum(segments) == len(q_points)
+    if is_band:
+        ends = np.cumsum(segments)
+        candidates = sorted({i for n, e in zip(segments, ends) for i in (e - n, e - 1)})
+        # Phonopy 4.x writes labels only in the header list, one [start, end] pair per segment
+        segment_labels = []
+        if 'labels:' in header:
+            for line in header.split('labels:')[1].splitlines()[1:]:
+                if not line.strip().startswith('-'):
+                    break
+                segment_labels.append([s.strip().strip('\'"') for s in line.strip()[1:].strip(' []').split(',')])
+        if len(segment_labels) == len(segments):
+            for (n, e), pair in zip(zip(segments, ends), segment_labels):
+                labels[e - n] = labels[e - n] or pair[0]
+                labels[e - 1] = labels[e - 1] or pair[-1]
+    else:
+        candidates = list(range(len(q_points)))
+
+    kind = "high-symmetry q-points" if is_band else "q-points"
+    iq = choose_qpoint(positions, labels, candidates, kind, yaml_file)
+
+    bands = q_points[iq].split('frequency:')[1:]
+    nbands = len(bands)
+    natoms = len(bands[0].split('atom')[1:]) if nbands > 0 else 0
+
+    if natoms == 0:
+        print("ERROR!\nNo eigenvectors found in YAML file. Rerun Phonopy with --eigenvectors.")
+        exit(1)
+
+    if natoms != len(structure):
+        print("ERROR!\nShape mismatch between eigenvectors and atomic positions.")
+        exit(1)
+
+    # Extract frequencies and eigenvector components (real, imaginary) at the chosen q-point
+    frequency = np.array(
+        [float(bands[b].split('eigenvector')[0]) for b in range(nbands)],
+        dtype=float
+    )
+
+    eigenvectors = np.zeros((nbands, natoms, 3), dtype=complex)
+    for b in range(nbands):
+        atom_blocks = bands[b].split('atom')[1:]
+        for a in range(natoms):
+            for d in range(3):
+                component = atom_blocks[a].split('[')[d + 1].split(']')[0].split(',')
+                eigenvectors[b, a, d] = complex(float(component[0]), float(component[1]))
+
+    # Bloch phase exp(2πi q·r) of each atom (not included in Phonopy eigenvectors)
+    eigenvectors *= np.exp(2j * np.pi * structure.get_scaled_positions() @ positions[iq])[None, :, None]
+
+    return frequency, real_modes(eigenvectors, structure.get_masses())
+
+
+def write_xsf_modes(structure, modes, scale, ascending):
+    """Write each vibrational mode to a separate XSF file.
+
+    Each output file mode_N.xsf contains the crystal lattice vectors
+    and atomic positions augmented with displacement vectors, suitable
+    for visualization in VESTA or XCrySDen. Mode numbering follows
+    ascending order for Phonopy input and VASP phonon dispersion, and
+    descending order (highest frequency first) for the OUTCAR Γ block.
+
+    Parameters
+    ----------
+    structure : ase.Atoms
+        ASE Atoms object containing the crystal structure.
+    modes : np.ndarray, shape (n_modes, n_atoms, 3)
+        Displacement vectors for each mode (mass-unweighted).
+    scale : float
+        Scaling factor applied to displacement vectors for visualization.
+    ascending : bool
+        If True, number modes in ascending order (Phonopy, VASP phonon dispersion).
+        If False, number modes in descending order (OUTCAR Γ block).
+    """
+
+    total_modes = modes.shape[0]
+    total_atoms = len(structure)
+    symbols     = structure.get_chemical_symbols()
+    place       = len(str(total_modes))
+    if modes.shape[1] != total_atoms:
+        print("ERROR!\nShape mismatch between eigenvectors and atomic positions.")
+        exit(1)
+
+    for j in range(total_modes):
+        vector = modes[j] * scale
+        positions_vector = np.hstack((structure.positions, vector))
+
+        mode_index  = j + 1 if ascending else total_modes - j
+        output_name = f"mode_{str(mode_index).zfill(place)}.xsf"
+
+        with open(output_name, 'w') as o:
+            o.write("CRYSTAL\n")
+            o.write("PRIMVEC\n")
+            o.write("\n".join(
+                ' '.join(f'{a:20.16f}' for a in lattice_row)
+                for lattice_row in structure.cell
+            ))
+            o.write("\nPRIMCOORD\n")
+            o.write(f"{total_atoms:3d} 1\n")
+            o.write("\n".join(
+                f'{symbols[k]:3s}' + ' '.join(f'{a:20.16f}' for a in positions_vector[k])
+                for k in range(total_atoms)
+            ))
 
 
 def main():
-    """Parses command-line arguments and writes a POSCAR with vacuum added.
-    """
-    if '-h' in argv or '--help' in argv or len(argv) != 3:
+    """Parse arguments, read inputs, and write vibrational mode XSF files."""
+
+    if '-h' in argv or '--help' in argv or len(argv) < 2:
         usage()
 
-    unformat = read_POSCAR(argv[1])
-    vacuumed = modify_vacuum(unformat["lattice_matrix"], unformat["positions_direct"])
-    positions_cartesian = direct_to_cartesian(vacuumed["lattice_matrix"], vacuumed["positions_direct"])
-    mapping = mapping_elements(unformat["elements"], unformat["atom_counts"], positions_cartesian,
-                               vacuumed["positions_direct"], unformat["species"], unformat["selective_dynamics"],
-                               unformat["flags"])
-    labels = define_labels(mapping["elements"], mapping["atom_counts"])
-    write_POSCAR(argv[2], vacuumed["lattice_matrix"], mapping["elements"], mapping["atom_counts"],
-                 mapping["positions_cartesian"], mapping["positions_direct"], unformat["selective_dynamics"],
-                 mapping["flags"], labels)
+    if argv[1].endswith(".h5"):
+        if len(argv) > 3:
+            usage()
+        scale = parse_scale(argv[2]) if len(argv) == 3 else 1.0
+        structure, modes = read_modes_h5(argv[1])
+        ascending = True
+    else:
+        if not (3 <= len(argv) <= 4):
+            usage()
+        poscar_file = argv[1]
+        input_file  = argv[2]
+        scale       = parse_scale(argv[3]) if len(argv) == 4 else 1.0
 
-    verb = "Added" if vacuumed["mode"] == "add" else "Rebuilt"
-    print(f"\n{verb} vacuum of {vacuumed['vacuum']:.4f} Å along the {vacuumed['direction']}-direction.\n")
+        if input_file.endswith(".h5"):
+            print(f"WARNING! {poscar_file} is not used: the primitive cell is read from {input_file}.")
+            structure, modes = read_modes_h5(input_file)
+            ascending = True
+        elif input_file.endswith(".yaml"):
+            structure = read_structure(poscar_file)
+            _, modes = read_modes_phonopy(input_file, structure)
+            ascending = True
+        else:
+            structure = read_structure(poscar_file)
+            structure, modes, ascending = read_modes_outcar(input_file, structure)
+
+    write_xsf_modes(structure, modes, scale, ascending)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
