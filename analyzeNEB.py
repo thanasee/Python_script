@@ -128,7 +128,6 @@ def read_POSCAR(filepath):
                         elements[idx] = name
                     else:
                         print("ERROR! The name of species must be a valid element symbol.")
-        atom_counts = [int(x) for x in lines[5].split()]
         selective_dynamics = lines[6].lower().startswith('s')
         position_start = 8 if selective_dynamics else 7
     else:
@@ -993,14 +992,14 @@ def main():
 
     # directories
     directories = find_image_dirs()
-    if not directories:
-        print("ERROR! No NEB image directories (00, 01, ...) found.")
+    if len(directories) < 2:
+        print("ERROR! At least two NEB image directories (00, 01, ...) are needed; "
+              f"found {len(directories)}.")
         exit(1)
     print(f"\nImage directories: {' '.join(directories)}\n")
 
     # SSNEB auto-detect
-    outcar_01 = os.path.join(directories[1] if len(directories) > 1 else directories[0],
-                             'OUTCAR')
+    outcar_01 = os.path.join(directories[1], 'OUTCAR')
     ssneb = os.path.isfile(outcar_01) and _detect_ssneb(outcar_01)
     if ssneb:
         print("SSNEB mode detected (LNEBCELL = T)\n")
