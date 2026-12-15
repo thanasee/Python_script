@@ -114,7 +114,6 @@ def read_POSCAR(filepath):
                         elements[idx] = name
                     else:
                         print("ERROR! The name of species must be a valid element symbol.")
-        atom_counts = [int(x) for x in lines[5].split()]
         selective_dynamics = lines[6].lower().startswith('s')
         position_start = 8 if selective_dynamics else 7
     else:
