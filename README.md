@@ -21,7 +21,7 @@ All scripts are standalone command-line tools with interactive prompts; `-h` pri
 
 ## Requirements
 
-Python 3.8+, NumPy, SciPy, h5py, PyYAML, matplotlib, ASE, spglib, hiPhive, Phonopy/Phono3py
+Python 3.8+, NumPy, SciPy, h5py, PyYAML, matplotlib, ASE, spglib (2.7+ for the layer groups of the 2D scripts), hiPhive, Phonopy/Phono3py
 
 ---
 
@@ -37,7 +37,7 @@ Enforces the rotational sum rules (Huang, Born-Huang) on the second-order force 
 Usage: enforceIFC.py <input FORCE_CONSTANTS>
 ```
 
-The corrected IFC2 replaces the input in the same format and layout; the original is kept as `<name>_old<ext>` (the script stops if it exists), and compact files take `primitive_matrix` from a phonopy/phono3py yaml in the working directory. Without an argument, `FORCE_CONSTANTS` is used, generated with Phonopy 4.x from `vaspout-*.h5` and `phonopy_disp.yaml` if missing.
+The corrected IFC2 replaces the input in the same format and layout; the original is kept as `<name>_old<ext>` (the script stops if it exists), and compact files take `primitive_matrix` from a phonopy/phono3py yaml in the working directory. Without an argument, `FORCE_CONSTANTS` is used; if missing, it is written by Phonopy 4.x from `phonopy_params.yaml`, which is first made from `vaspout-sposcar.h5`, the displacement `vaspout-*.h5` files and `phonopy_disp.yaml` if needed.
 
 #### `calRMS.py`
 **Inspired by:** [ACS Appl. Energy Mater. 2022, 5, 11, 14522–14530](https://doi.org/10.1021/acsaem.2c03141)
@@ -73,7 +73,7 @@ The input needs eigenvectors: `phonopy-load --band "<band path>" --band-connecti
 
 #### `getQPATH.py`
 
-Writes `QLINES.dat` (the format of [VASPKIT](https://doi.org/10.1016/j.cpc.2021.108033) `KLINES.dat`) from a `band.dat` made by `phonopy-bandplot --gnuplot`: high-symmetry ticks, outer box and zero-frequency line for xmgrace or gnuplot, with the frequency window rounded outward to multiples of 5 THz.
+Writes `QLINES.dat` (the format of [VASPKIT](https://doi.org/10.1016/j.cpc.2021.108033) `KLINES.dat`) from a `band.dat` made by `phonopy-bandplot --gnuplot`: high-symmetry ticks, outer box and zero-frequency line for xmgrace or gnuplot. The frequency window is rounded outward to multiples of 5 THz, with 5 THz added at the top and the bottom at −5 THz or lower.
 
 ```
 Usage: getQPATH.py <input band.dat>
@@ -97,14 +97,14 @@ Mode-resolved thermal transport from one Phono3py 4.x `kappa-mXXX.hdf5` file (`-
 Usage: analyzePhono3py.py <kappa HDF5 file> <gruneisen HDF5 file (optional)>
 ```
 
-Without a Grüneisen file on the same mesh, the script offers to run `phono3py --mesh <mesh> --gruneisen`. The optional 2D renormalization is recorded in `Renorm2D_info.dat`. κ<sub>L</sub> is in W/(m·K), Voigt order (xx yy zz yz xz xy).
+Without a Grüneisen file on the same mesh, the script offers to run `phono3py --mesh <mesh> --gruneisen`. The optional 2D renormalization is recorded in `Renorm2D_info-mXXX.dat`. κ<sub>L</sub> is in W/(m·K), Voigt order (xx yy zz yz xz xy).
 
 **Output** (`<tag>-mXXX.dat`):
 - **vs. temperature:** total, per-band and % κ<sub>L</sub>, C<sub>v</sub>, average lifetimes (`KappaVsT`, `Kappa_bandVsT`, `ContributeKappaVsT`, …)
 - **vs. frequency:** group velocity, Grüneisen, isotope scattering, P<sub>qj</sub> (`GvVsFrequency`, `GruneisenVsFrequency`, …)
 - **per temperature** (`T<value>K/`): Γ, τ, and mode, cumulative and derivative κ<sub>L</sub> vs. frequency and mean free path
 
-**Notes:** `--tt` datasets are written as stored, with no derived total; `--lbte --reducible-colmat` writes only κ<sub>L</sub> vs. temperature; `ContributeKappaVsT` and `Tau_CRTAVsT` use the sum of `mode_kappa` if it differs from `kappa`; outputs needing a missing dataset (`mode_kappa`, `mode_kappa_RTA`, `gv_by_gv`) are skipped with a warning.
+**Notes:** a file without `kappa` (or without `group_velocity`, except `--reducible-colmat` files) stops the script; `--tt` datasets are written as stored, with no derived total; `--lbte --reducible-colmat` writes only κ<sub>L</sub> vs. temperature; `ContributeKappaVsT` and `Tau_CRTAVsT` use the sum of `mode_kappa` if it differs from `kappa`; outputs needing a missing dataset (`mode_kappa`, `mode_kappa_RTA`, `gv_by_gv`) are skipped with a warning.
 
 #### `poscar2control.py`
 
@@ -187,15 +187,15 @@ Usage: ElasticTensor2D.py pre  <structure file>   # Generate strained POSCARs
        ElasticTensor2D.py post                    # Fit energies/stresses and extract constants
 ```
 
-**`pre`:** saves the method to `METHOD`, detects the 2D lattice type (spglib layer group) and writes `unstrain/POSCAR` and `<strain set>/strain<±δ>/POSCAR` for strains from −2% to +2% (extra C16/C26 sets for oblique cells); run VASP in `unstrain/` too.
+**`pre`:** saves the method to `METHOD`, detects the 2D lattice type (spglib layer group) and writes `unstrain/POSCAR` and `<strain set>/strain<±δ>/POSCAR` for strains from −2% to +2% (extra C16/C26 sets for oblique cells, energy method only); run VASP in `unstrain/` too.
 
-**`post`:** fits energies (quadratic) or stresses (linear; needs ENCUT ≈ 1.3 × ENMAX) from each `OUTCAR`, skipping sets with missing or unconverged runs, sets C16 = C26 = 0 unless the cell is oblique, checks stability and writes E(θ), ν(θ), G(θ). A failed method does not stop the other.
+**`post`:** fits energies (quadratic) or stresses (linear; needs ENCUT ≈ 1.3 × ENMAX) from each `OUTCAR`, skipping sets with missing or unconverged runs, sets C16 = C26 = 0 unless the cell is oblique, checks stability and writes E(θ), ν(θ), G(θ) (skipped for an unstable tensor). A failed method does not stop the other.
 
 **Output:** `StrainVsEnergy_<set>.dat`, `StrainVsStress_<set>.dat`, `Elastic.dat`, `Young.dat`, `Poisson.dat`, `Shear.dat` — with a `_<method>` suffix, plus `Elastic_compare.dat`, when both methods are used.
 
 #### `vaspPiezoelectric.py`
 
-Piezoelectric stress tensor e (C/m<sup>2</sup>) from `OUTCAR` and strain tensor d = e·C<sup>−1</sup> (pm/V), for 2D (thickness-corrected) or 3D materials.
+Piezoelectric stress tensor e from `OUTCAR` and strain tensor d = e·C<sup>−1</sup> (pm/V), for 2D or 3D materials. 3D: e in C/m<sup>2</sup>, C in GPa; 2D: in-plane e in 10<sup>−10</sup> C/m and C in N/m (multiplied by the cell height along c).
 
 ```
 Usage: vaspPiezoelectric.py <POSCAR> <OUTCAR>
@@ -287,7 +287,7 @@ Usage: vaspMirror.py <POSCAR> <output POSCAR>
 #### `vaspSwap.py`
 **Inspired by:** [VASPKIT](https://vaspkit.com/)
 
-Swaps two lattice vectors (as VASPKIT task 405), keeping the cell right-handed.
+Swaps two lattice vectors (as VASPKIT task 405), keeping the cell right-handed; the output is the mirror image of the input (the same structure unless it is chiral).
 
 ```
 Usage: vaspSwap.py <POSCAR> <output POSCAR>
@@ -306,7 +306,7 @@ Usage: vaspRotate.py <POSCAR> <output POSCAR>
 
 #### `vaspFix.py`
 
-Sets Selective Dynamics flags for atoms chosen by index/label, outside a cutoff radius from a reference centroid, or from `FIXED_ATOMS_LIST` (also written for reuse). Directions are a/b/c (Direct) or x/y/z (Cartesian), but VASP applies the flags along the lattice vectors.
+Sets Selective Dynamics flags for atoms chosen by index/label, outside a cutoff radius from a reference centroid, or from `FIXED_ATOMS_LIST` (also written for reuse). Directions are a/b/c (Direct) or x/y/z (Cartesian), but VASP applies the flags along the lattice vectors. Repeated element blocks are regrouped first, and typed indexes follow that output order.
 
 ```
 Usage: vaspFix.py <POSCAR> <output POSCAR>
@@ -342,7 +342,7 @@ The cell is built by an exact fractional matrix with the lattice metric symmetri
 
 #### `vaspStack.py`
 
-Generates bilayers from one monolayer, for every z-flip (F<sub>0</sub>, F<sub>z</sub>) × point operation of its 2D lattice × stacking shift, and writes only the symmetry-distinct ones.
+Generates bilayers from one monolayer (vacuum along c, normal to the xy plane), for every z-flip (F<sub>0</sub>, F<sub>z</sub>) × point operation of its 2D lattice × stacking shift, and writes only the symmetry-distinct ones.
 
 ```
 Usage: vaspStack.py <POSCAR>
@@ -355,7 +355,7 @@ The lattice type and its operations come from the cell shape: rotations R<θ> (c
 #### `vaspTwist.py`
 **Inspired by:** [CellMatch](https://doi.org/10.1016/j.cpc.2015.08.038) and [vasp-grace-tensorpotential](https://github.com/Asif-Iqbal-Bhatti/vasp-grace-tensorpotential/blob/main/src/vasp_grace/moire.py)
 
-Moiré bilayers from exact commensurate supercells: one POSCAR gives a homobilayer, two give a heterobilayer.
+Moiré bilayers from exact commensurate supercells of monolayers with vacuum along z. One POSCAR, or two with the same in-plane lattice and composition, give a homobilayer; otherwise a heterobilayer.
 
 ```
 Usage: vaspTwist.py <POSCAR1> [POSCAR2]
@@ -366,7 +366,7 @@ Usage: vaspTwist.py <POSCAR1> [POSCAR2]
 
 Each monolayer is first moved in-plane so its highest-symmetry point (origin of the spglib standard layer-group setting) lies on the twist axis at the cell origin.
 
-Limits: 500 atoms, θ = 0–180°. Candidates are saved to `TWIST_LIST.dat` and reused for the same input; selected ones are written to `<index>_<theta>_<atoms>/<shift_no>_<stacking_label>/POSCAR`, with the gap as in `vaspStack.py`.
+Limits: 500 atoms; θ = 0–180° in the heterobilayer search. Candidates are saved to `TWIST_LIST.dat` and reused when the input matches the saved snapshot (`original.vasp`, or `bottom.vasp` and `top.vasp`); selected ones are written to `<index>_<theta>_<atoms>/<shift_no>_<stacking_label>/POSCAR`, with the gap as in `vaspStack.py`.
 
 #### `vaspAdsorb.py`
 **Inspired by:** [Aroon Ananchuensook](https://scholar.google.com/citations?user=6mmg4mUAAAAJ)
@@ -494,7 +494,7 @@ Usage: vaspCharge.py <CHGCAR>
 9. Supercell → `CHGCAR_SUPERCELL.vasp`
 10. STM image (Tersoff-Hamann, vacuum on +c; constant height or current) → `STM_X.grd`, `STM_Y.grd`, `STM_DENSITY.grd` or `STM_TOPOGRAPHY.grd`
 
-`.vasp` files keep VASP's ρ·V<sub>cell</sub> without augmentation (for visualization only); `.grd` and `.dat` files are in e/Å<sup>3</sup>.
+`.vasp` files keep VASP's ρ·V<sub>cell</sub> without augmentation (for visualization only). Densities in `.grd` and `.dat` files are in e/Å<sup>3</sup>; the `*_X.grd`/`*_Y.grd` coordinate grids, positions and `STM_TOPOGRAPHY.grd` heights are in Å.
 
 #### `vaspChargeDiff.py`
 **Inspired by:** [VASPKIT](https://vaspkit.com/)
@@ -533,13 +533,13 @@ Usage: vaspBorn.py <OUTCAR, vasprun.xml or vaspout.h5>
 
 #### `vaspMagmom.py`
 
-Writes an initial `MAGMOM` from the POSCAR composition into `INCAR`, edited in place (`ISPIN = 2`, `NUPDOWN` removed) or written from a template.
+Writes an initial collinear `MAGMOM` from the POSCAR composition into `INCAR`, edited in place (`ISPIN = 2`, `NUPDOWN` removed) or written from a template.
 
 ```
 Usage: vaspMagmom.py <POSCAR>
 ```
 
-Transition metals, Ce–Yb and U get magnetic defaults and other elements 0.6 (a single such atom gets its free-atom unpaired-electron count); with `LNONCOLLINEAR` or `LSORBIT`, each atom gets (0, 0, m) along `SAXIS`.
+Sc–Cu, Y–Ag, Hf–Au, Ce–Yb and U get magnetic defaults and other elements 0.6 (a single such atom gets its free-atom unpaired-electron count). Non-collinear runs (`LNONCOLLINEAR`, `LSORBIT`) are not supported.
 
 ---
 
@@ -547,8 +547,8 @@ Transition metals, Ce–Yb and U get magnetic defaults and other elements 0.6 (a
 
 - Standalone scripts with a `main()` entry point and NumPy-style docstrings
 - Interactive prompts ask again on invalid input, with `readline` line editing
-- POSCAR input: VASP4/5/6, any scaling factor, Selective Dynamics, non-orthogonal cells; VASP4 element names come from `POTCAR`
-- Output POSCARs carry atom labels (e.g. `Mo001`, `S002`); `.dat` files have column headers for xmgrace
+- POSCAR input: VASP4/5/6, any scaling factor, Selective Dynamics, non-orthogonal cells; VASP4 element names come from `POTCAR`, or are asked for if it is missing
+- Output POSCARs carry atom labels, one digit wider than the largest element count (e.g. `Mo01`, `S02`); `.dat` files have column headers for xmgrace
 - Messages: `ERROR!` stops the script (or asks again at a prompt); `WARNING!` reports a problem and continues; `REMIND!` notes a default or assumption
 - vdW radii: S. Alvarez, *Dalton Trans.* **42**, 8617 (2013); 2.00 Å beyond Rn
 - 2D renormalization (`convergePhono3py.py`, `analyzePhono3py.py`): κ<sub>L</sub> is multiplied by L<sub>proj</sub>/t, with t = t<sub>eff</sub> (atomic span + vdW radii of the outermost atoms) or a custom thickness; units stay W/(m·K)
