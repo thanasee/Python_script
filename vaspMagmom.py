@@ -14,7 +14,7 @@ def usage():
     print("""
 Usage: vaspMagmom.py <POSCAR>
 
-This script writes an initial MAGMOM tag to INCAR based on element composition
+This script writes an initial collinear MAGMOM tag to INCAR based on element composition
 read from a POSCAR/CONTCAR file, using standard per-element default moments.
 
 This script was developed by Thanasee Thanasarnsurapong.
@@ -152,7 +152,6 @@ def read_POSCAR(filepath):
                         elements[idx] = name
                     else:
                         print("ERROR! The name of species must be a valid element symbol.")
-        atom_counts = [int(x) for x in lines[5].split()]
         selective_dynamics = lines[6].lower().startswith('s')
         position_start = 8 if selective_dynamics else 7
     else:
@@ -352,33 +351,6 @@ def build_magmom_string(species, magmom_values):
     return " ".join(groups)
 
 
-def build_magmom_string_noncollinear(species, magmom_values):
-    """Build a non-collinear MAGMOM value: three components per atom.
-
-    Each atom gets the vector (0, 0, m), i.e. its moment along the spin
-    quantization axis SAXIS (the z axis when SAXIS is not set). The 3N values
-    are run-length-encoded with VASP's 'count*value' shorthand, so two Fe
-    atoms with m = 5.0 give '2*0.0 5.0 2*0.0 5.0'.
-
-    Parameters
-    ----------
-    species        : list[str]         — per-atom element labels, in POSCAR file order
-    magmom_values  : dict[str, float]  — element -> magnetic moment
-
-    Returns
-    -------
-    str — MAGMOM tag value with 3N values
-    """
-    flat = []
-    for s in species:
-        flat.extend([0.0, 0.0, round(magmom_values[s], 1)])
-    groups = []
-    for value, group in groupby(flat):
-        count = len(list(group))
-        groups.append(f"{count}*{value:.1f}" if count > 1 else f"{value:.1f}")
-    return " ".join(groups)
-
-
 _TAG_PATTERN = re.compile(r'^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=')
 
 
@@ -448,62 +420,6 @@ def find_tag_line(lines, tag):
         if match and match.group(1).upper() == tag.upper():
             return i
     return None
-
-
-def get_tag_value(lines, tag):
-    """Return the value of `tag` with any inline comment removed, or None.
-
-    The value ends at '#', '!' or ';' (the start of a comment or of another
-    tag on the same line).
-
-    Parameters
-    ----------
-    lines : list[str]
-    tag   : str — INCAR tag name, e.g. 'LSORBIT'
-
-    Returns
-    -------
-    str or None
-    """
-    idx = find_tag_line(lines, tag)
-    if idx is None:
-        return None
-    value = lines[idx].split('=', 1)[1]
-    return re.split(r'[#!;]', value, maxsplit=1)[0].strip()
-
-
-def is_true(value):
-    """Interpret a VASP logical value ('.TRUE.', 'T', '.T.', 'True', ...).
-
-    Parameters
-    ----------
-    value : str or None
-
-    Returns
-    -------
-    bool — True only for a value whose first letter (after any '.') is T
-    """
-    if not value:
-        return False
-    return value.split()[0].lstrip('.').upper().startswith('T')
-
-
-def is_noncollinear(lines):
-    """Check whether the INCAR asks for a non-collinear run.
-
-    LSORBIT = .TRUE. switches on LNONCOLLINEAR automatically in VASP, so
-    either tag being true means MAGMOM needs three values per atom.
-
-    Parameters
-    ----------
-    lines : list[str]
-
-    Returns
-    -------
-    bool
-    """
-    return (is_true(get_tag_value(lines, 'LNONCOLLINEAR')) or
-            is_true(get_tag_value(lines, 'LSORBIT')))
 
 
 def tag_line_count(lines, idx):
@@ -599,7 +515,7 @@ def write_INCAR(filepath, lines):
 
 
 def main():
-    """Parse arguments, build the MAGMOM tag from POSCAR composition, and overwrite INCAR in place."""
+    """Parse arguments, build the collinear MAGMOM tag from POSCAR composition, and overwrite INCAR in place."""
 
     if '-h' in argv or '--help' in argv or len(argv) != 2:
         usage()
@@ -615,23 +531,15 @@ def main():
     element_counts = Counter(poscar["species"])
 
     magmom_values = build_default_magmom_values(unique_elements, element_counts)
+    magmom_string = build_magmom_string(poscar["species"], magmom_values)
 
     if os.path.exists(incar_file):
         lines = read_INCAR(incar_file)
         remove_tag(lines, "NUPDOWN")
-        if is_noncollinear(lines):
-            # Non-collinear: 3 values per atom; ISPIN is not used, so leave it alone
-            magmom_string = build_magmom_string_noncollinear(poscar["species"], magmom_values)
-            set_tag(lines, "MAGMOM", magmom_string)
-            print("REMIND! LNONCOLLINEAR/LSORBIT found in INCAR: MAGMOM is written as "
-                  "(0, 0, m) per atom, i.e. along SAXIS (z by default).")
-        else:
-            magmom_string = build_magmom_string(poscar["species"], magmom_values)
-            set_tag(lines, "MAGMOM", magmom_string)
-            if ensure_ispin(lines):
-                set_tag(lines, "ISPIN", "2")
+        set_tag(lines, "MAGMOM", magmom_string)
+        if ensure_ispin(lines):
+            set_tag(lines, "ISPIN", "2")
     else:
-        magmom_string = build_magmom_string(poscar["species"], magmom_values)
         lines = default_INCAR_lines(magmom_string)
 
     write_INCAR(incar_file, lines)
