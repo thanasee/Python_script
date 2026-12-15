@@ -113,7 +113,6 @@ def read_POSCAR(filepath):
                         elements[idx] = name
                     else:
                         print("ERROR! The name of species must be a valid element symbol.")
-        atom_counts = [int(x) for x in lines[5].split()]
         selective_dynamics = lines[6].lower().startswith('s')
         position_start = 8 if selective_dynamics else 7
     else:
@@ -655,24 +654,23 @@ Input element-symbol and/or atom-indexes to choose ({1:>3} to {total_atoms:>3})
     return selected_atoms
 
 
-def select_file(total_atoms, labels, order):
+def select_file(total_atoms, labels):
     """Read Selective Dynamics flags from a FIXED_ATOMS_LIST file.
 
     Tries the default filename 'FIXED_ATOMS_LIST' in the current directory
     first. On failure, atom-count mismatch, or label mismatch, the user is
     prompted for the correct path and the check is retried. The file lists
-    atoms in output (element-grouped) order; flags are mapped back to input
-    POSCAR order.
+    atoms in output (element-grouped) order, the same order used by the
+    prompts and the output POSCAR.
 
     Parameters
     ----------
     total_atoms : int       — expected number of atoms (used to validate the file)
     labels      : list[str] — per-atom labels in output order (used to validate the file)
-    order       : list[int] — input-POSCAR index of each atom in output order
 
     Returns
     -------
-    flags : np.ndarray (N, 3) — T/F flag strings in input POSCAR order
+    flags : np.ndarray (N, 3) — T/F flag strings in output order
     """
 
     select_file = 'FIXED_ATOMS_LIST'
@@ -690,9 +688,7 @@ def select_file(total_atoms, labels, order):
         elif [row[1] for row in rows] != labels:
             print("ERROR! The atom labels in FIXED_ATOMS_LIST and POSCAR files not match!")
         else:
-            flags = np.full((total_atoms, 3), 'T')
-            flags[order] = [row[2:5] for row in rows]
-            return flags
+            return np.array([row[2:5] for row in rows])
         select_file = input("Enter your FIXED_ATOMS_LIST path: ")
 
 
@@ -760,7 +756,7 @@ Input the Cartesian direction index to fix (1 to 3):
         print("ERROR! Directions must be between 1 and 3. Try again.")
 
 
-def fix_mode(lattice_matrix, total_atoms, positions_cartesian, species, flags, labels, order, is_direct=True):
+def fix_mode(lattice_matrix, total_atoms, positions_cartesian, species, flags, labels, is_direct=True):
     """Prompt the user to choose a fixing method and return the updated flags array.
 
     Three selection methods are available:
@@ -770,6 +766,8 @@ def fix_mode(lattice_matrix, total_atoms, positions_cartesian, species, flags, l
 
     For modes 1 and 2, the user is also asked which directions to fix
     via select_direction(), and the chosen atoms are set to 'F' accordingly.
+    All arrays are in output (element-grouped) order, so typed indexes match
+    the labels in the output POSCAR and FIXED_ATOMS_LIST.
 
     Parameters
     ----------
@@ -778,8 +776,7 @@ def fix_mode(lattice_matrix, total_atoms, positions_cartesian, species, flags, l
     positions_cartesian : np.ndarray (N, 3) — Cartesian coordinates in Å
     species             : list[str]         — per-atom element label
     flags               : np.ndarray (N, 3) — current T/F flags to be modified
-    labels              : list[str]         — per-atom labels in output order (mode 3)
-    order               : list[int]         — input-POSCAR index of each atom in output order (mode 3)
+    labels              : list[str]         — per-atom labels (mode 3 check)
     is_direct           : bool              — whether the input POSCAR uses Direct coordinates (prompt labels)
 
     Returns
@@ -802,7 +799,7 @@ Choices of fixing atoms method
             selected_atoms = select_radius(lattice_matrix, total_atoms, positions_cartesian, species)
             break
         elif fix_mode == '3':
-            flags = select_file(total_atoms, labels, order)
+            flags = select_file(total_atoms, labels)
             return flags
         else:
             print("ERROR! Must choose fixing atoms method")
@@ -850,19 +847,26 @@ def main():
 
     poscar = read_POSCAR(argv[1])
 
-    # Resolve the output element order first, so mode 3 can map the file onto input order
+    # Resolve the output element order first; repeated element blocks are regrouped,
+    # and every prompt, label and FIXED_ATOMS_LIST index follows this output order.
     sort_elements = check_elements(poscar["elements"])
     elements = sort_elements if sort_elements is not None else poscar["elements"]
     order = [i for element in elements
              for i, symbol in enumerate(poscar["species"]) if symbol == element]
-    labels = define_labels(elements, [poscar["species"].count(element) for element in elements])
+    species = [poscar["species"][i] for i in order]
+    atom_counts = [species.count(element) for element in elements]
+    positions_cartesian = poscar["positions_cartesian"][order]
+    positions_direct = poscar["positions_direct"][order]
+    labels = define_labels(elements, atom_counts)
 
     flags, skip = refix(poscar["total_atoms"], poscar["selective_dynamics"], poscar["flags"])
+    if poscar["selective_dynamics"]:
+        flags = flags[order]       # existing flags are in input order; a reset is all T anyway
     if not skip:
-        flags = fix_mode(poscar["lattice_matrix"], poscar["total_atoms"], poscar["positions_cartesian"],
-                         poscar["species"], flags, labels, order, poscar["is_direct"])
-    mapping = mapping_elements(poscar["elements"], poscar["atom_counts"], poscar["positions_cartesian"],
-                               poscar["positions_direct"], poscar["species"], True, flags, sort_elements)
+        flags = fix_mode(poscar["lattice_matrix"], poscar["total_atoms"], positions_cartesian,
+                         species, flags, labels, poscar["is_direct"])
+    mapping = mapping_elements(elements, atom_counts, positions_cartesian, positions_direct,
+                               species, True, flags, elements)
     write_POSCAR(argv[2], poscar["lattice_matrix"], mapping["elements"], mapping["atom_counts"],
                  mapping["positions_cartesian"], mapping["positions_direct"], True,
                  mapping["flags"], labels)
