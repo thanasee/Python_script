@@ -41,115 +41,71 @@ _ELEMENT_SYMBOLS = [
 
 
 def read_POSCAR(filepath):
-    """Read a VASP POSCAR file and return its contents as a dictionary.
+    """Read a VASP4/5/6 POSCAR into a dictionary.
 
-    Supports both VASP4 (no element line) and VASP5 (with element line) formats,
-    scalar and negative (volume-based) scaling factors, a 3-component scaling
-    vector, Selective Dynamics, and both Direct and Cartesian coordinate modes.
-
-    Parameters
-    ----------
-    filepath : str
-        Path to the POSCAR file to read.
-
-    Returns
-    -------
-    dict with keys:
-        lattice_matrix      : np.ndarray, shape (3, 3)  — lattice vectors in Å
-        elements            : list[str]                 — element symbols
-        atom_counts         : list[int]                 — number of atoms per element
-        total_atoms         : int                       — total number of atoms
-        is_direct           : bool                      — whether Direct coordinates are used
-        positions_cartesian : np.ndarray, shape (N, 3)  — Cartesian coordinates in Å
-        positions_direct    : np.ndarray, shape (N, 3)  — fractional coordinates
-        species             : list[str]                 — element symbol per atom
-        selective_dynamics  : bool                      — whether Selective Dynamics is present
-        flags               : np.ndarray or None        — T/F flags per atom, or None
+    Handles 1 or 3 scaling factors (negative = target volume), Selective Dynamics,
+    and Direct or Cartesian input. Lattice vectors are rows, in Å.
     """
     if not os.path.exists(filepath):
         print(f"ERROR!\nFile: {filepath} does not exist.")
         exit(1)
 
-    with open(filepath, 'r') as poscar:
-        lines = poscar.readlines()
+    with open(filepath, 'r') as f:
+        lines = f.readlines()
 
-    # Parse the scaling factor (line 2):
-    # - 1 value  : uniform scalar; negative means target volume in Å**3
-    # - 3 values : per-axis scale applied row-wise to the lattice matrix
-    if len(lines[1].split()) == 1:
-        raw_scale = float(lines[1])
-        raw_lattice_matrix = np.array([[float(x) for x in line.split()]
-                                       for line in lines[2:5]])
-        if raw_scale < 0:
-            volume = np.abs(np.linalg.det(raw_lattice_matrix))
-            scale = np.cbrt(np.abs(raw_scale) / volume)
-        elif raw_scale == 0:
-            print("ERROR! The scaling factor must be not zero.")
+    try:
+        # Scaling factor: 1 value, or 3 values for the x, y, z components
+        scale = np.array(lines[1].split(), dtype=float)
+        if len(scale) not in (1, 3) or not scale.all():
+            print("ERROR! The scaling factor must be 1 or 3 non-zero numbers.")
             exit(1)
+        lattice_matrix = np.array([line.split()[:3] for line in lines[2:5]], dtype=float)
+        if len(scale) == 1 and scale[0] < 0:
+            scale = np.cbrt(-scale / np.abs(np.linalg.det(lattice_matrix)))
+        lattice_matrix = lattice_matrix * scale
+
+        if lines[5].split()[0].isdecimal():
+            # VASP4 has no element line: use POTCAR, or ask
+            atom_counts = [int(x) for x in lines[5].split()]
+            start = 6
+            elements = read_POTCAR(os.path.join(os.path.dirname(os.path.abspath(filepath)), "POTCAR"))
+            if elements is None or len(elements) != len(atom_counts):
+                elements = [None] * len(atom_counts)
+                while None in elements:
+                    missing = [i for i, e in enumerate(elements) if e is None]
+                    names = input(f"Enter the name of species No. {missing[0] + 1:>3}: ").split()
+                    for name, idx in zip(names, missing):
+                        if name in _ELEMENT_SYMBOLS:
+                            elements[idx] = name
+                        else:
+                            print("ERROR! The name of species must be a valid element symbol.")
         else:
-            scale = raw_scale
-        lattice_matrix = raw_lattice_matrix * scale
-    elif len(lines[1].split()) == 3:
-        scale = np.array(list(map(float, lines[1].split())))
-        lattice_matrix = np.array([[float(x) * scale[i] for i, x in enumerate(line.split())]
-                                   for line in lines[2:5]])
-    else:
-        print("ERROR! The scaling factor must be 1 or 3 components.")
+            # Strip POTCAR suffixes such as '_pv' or '/hash'
+            elements = [name.split('/')[0].split('_')[0] for name in lines[5].split()]
+            atom_counts = [int(x) for x in lines[6].split()]
+            start = 7
+        if len(elements) != len(atom_counts):
+            raise ValueError
+        total_atoms = sum(atom_counts)
+
+        # As in VASP, only the first letter counts: S = Selective dynamics, C or K = Cartesian
+        selective_dynamics = lines[start].strip().lower().startswith('s')
+        start += selective_dynamics
+        is_direct = not lines[start].strip().lower().startswith(('c', 'k'))
+        rows = [lines[start + 1 + i].split() for i in range(total_atoms)]
+        positions = np.array([row[:3] for row in rows], dtype=float).reshape(total_atoms, 3)
+        flags = np.array([row[3:6] for row in rows]).reshape(total_atoms, 3) if selective_dynamics else None
+    except (IndexError, ValueError):
+        print(f"ERROR!\nFile: {filepath} is incomplete or not in POSCAR format.")
         exit(1)
 
-    # Detect VASP4 vs VASP5 format by checking whether line 6 starts with a number.
-    # VASP4 has no element-symbol line, so the user is prompted for species names.
-    is_number = lines[5].split()[0].isdecimal()
-    if is_number:
-        # VASP4 format: no element line -> try POTCAR, else prompt user
-        atom_counts = [int(x) for x in lines[5].split()]
-        potcar_path = os.path.join(os.path.dirname(os.path.abspath(filepath)), "POTCAR")
-        elements = read_POTCAR(potcar_path)
-        if elements is None or len(elements) != len(atom_counts):
-            elements = [None] * len(atom_counts)
-            while None in elements:
-                missing = [i for i, e in enumerate(elements) if e is None]
-                names = input(f"Enter the name of species No. {missing[0] + 1:>3}: ").strip().split()
-                for name, idx in zip(names, missing):
-                    if name in _ELEMENT_SYMBOLS:
-                        elements[idx] = name
-                    else:
-                        print("ERROR! The name of species must be a valid element symbol.")
-        selective_dynamics = lines[6].lower().startswith('s')
-        position_start = 8 if selective_dynamics else 7
-    else:
-        # VASP5 format: element symbols present.
-        # Strip potential PAW/GGA suffixes such as '_pv' or '/GGA'.
-        names = lines[5].split()
-        elements = [name.split('/')[0].split('_')[0] for name in names]
-        atom_counts = [int(x) for x in lines[6].split()]
-        selective_dynamics = lines[7].lower().startswith('s')
-        position_start = 9 if selective_dynamics else 8
-
-    # Read atomic positions
-    total_atoms = sum(atom_counts)
-    position_stop = position_start + total_atoms
-    positions = np.array([[float(x) for x in lines[i].split()[:3]]
-                          for i in range(position_start, position_stop)])
-
-    # Build a per-atom species list (e.g. ['Mo', 'Mo', 'S', 'S', 'S'])
-    species = [x for i, x in enumerate(elements)
-               for _ in range(atom_counts[i])]
-
-    # Read Selective Dynamics T/F flags if present
-    flags = None
-    if selective_dynamics:
-        flags = np.array([[x for x in lines[i].split()[3:6]]
-                          for i in range(position_start, position_stop)])
-
-    # Convert coordinates to both Direct and Cartesian representations
-    is_direct = lines[position_start - 1].strip().lower().startswith('d')
     if is_direct:
         positions_direct = positions % 1.0
-        positions_cartesian = direct_to_cartesian(lattice_matrix, positions_direct)
+        # A tiny negative value (-1e-17) wraps to exactly 1.0; the second % brings it back to 0
+        positions_cartesian = (positions_direct % 1.0) @ lattice_matrix
     else:
         positions_cartesian = positions * scale
-        positions_direct = cartesian_to_direct(lattice_matrix, positions_cartesian)
+        positions_direct = (positions_cartesian @ np.linalg.inv(lattice_matrix)) % 1.0
 
     return {"lattice_matrix":      lattice_matrix,
             "elements":            elements,
@@ -158,459 +114,215 @@ def read_POSCAR(filepath):
             "is_direct":           is_direct,
             "positions_cartesian": positions_cartesian,
             "positions_direct":    positions_direct,
-            "species":             species,
+            "species":             [e for e, n in zip(elements, atom_counts) for _ in range(n)],
             "selective_dynamics":  selective_dynamics,
-            "flags":               flags if selective_dynamics else None}
+            "flags":               flags}
 
 
 def read_POTCAR(filepath):
-    """Read element symbols from a POTCAR file's TITEL lines.
-
-    Parameters
-    ----------
-    filepath : str
-        Path to the POTCAR file.
-
-    Returns
-    -------
-    elements : list[str] or None
-        Element symbols in POTCAR order (PAW suffixes stripped), or None
-        if the POTCAR file does not exist.
-    """
+    """Return the element symbols from the TITEL lines, or None if there is no POTCAR."""
     if not os.path.exists(filepath):
-        elements = None
-        return elements
+        return None
 
     with open(filepath, 'r') as f:
         names = [line.split()[3] for line in f if line.strip().startswith('TITEL')]
-    elements = [name.split('/')[0].split('_')[0] for name in names]
-    return elements
+    return [name.split('/')[0].split('_')[0] for name in names]
 
 
-def direct_to_cartesian(lattice_matrix, positions_direct):
-    """Convert fractional (Direct) coordinates to Cartesian coordinates.
-
-    Uses the relation:  r_cart = r_direct @ lattice_matrix
-
-    Parameters
-    ----------
-    lattice_matrix   : np.ndarray, shape (3, 3) — row vectors of the lattice in Å
-    positions_direct : np.ndarray, shape (N, 3) — fractional coordinates
-
-    Returns
-    -------
-    positions_cartesian : np.ndarray, shape (N, 3) — Cartesian coordinates in Å
-    """
-
-    positions = positions_direct % 1.0
-    positions_cartesian = positions @ lattice_matrix
-
-    return positions_cartesian
-
-
-def cartesian_to_direct(lattice_matrix, positions_cartesian):
-    """Convert Cartesian coordinates to fractional (Direct) coordinates.
-
-    Uses the relation:  r_direct = r_cart @ lattice_matrix^-1
-
-    Parameters
-    ----------
-    lattice_matrix      : np.ndarray, shape (3, 3) — row vectors of the lattice in Å
-    positions_cartesian : np.ndarray, shape (N, 3) — Cartesian coordinates in Å
-
-    Returns
-    -------
-    positions_direct : np.ndarray, shape (N, 3) — fractional coordinates in [0, 1)
-    """
-
-    positions_direct = (positions_cartesian @ np.linalg.inv(lattice_matrix)) % 1.0
-
-    return positions_direct
-
-
-def define_labels(elements, atom_counts):
-    """Generate per-atom labels used as inline comments in the POSCAR position block.
-
-    Labels take the form '<Symbol><index>' with the index zero-padded to the
-    width of the largest atom count plus one (e.g. 'Mo01', 'S003').
-
-    Parameters
-    ----------
-    elements    : list[str]  — element symbols in canonical order
-    atom_counts : list[int]  — number of atoms per element
-
-    Returns
-    -------
-    labels : list[str] — one label per atom in the same order as the position arrays
-    """
-
-    digits = len(str(max(atom_counts))) + 1
-    labels = [f"{symbol}{str(counter).zfill(digits)}"
-              for symbol, number in zip(elements, atom_counts)
-              for counter in range(1, number + 1)]
-
-    return labels
-
-
-def write_POSCAR(filepath, lattice_matrix, elements, atom_counts, positions_cartesian,
-                 positions_direct, selective_dynamics, flags, labels, direct=True):
-    """Write a VASP5-format POSCAR file with Direct coordinates.
-
-    The scale factor is always written as 1.0 because lattice vectors are
-    already stored in absolute Å units. Atom labels are appended as inline
-    comments after each position line for readability.
-
-    Parameters
-    ----------
-    filepath           : str
-    lattice_matrix     : np.ndarray (3, 3)  — lattice vectors in Å
-    elements           : list[str]          — element symbols in canonical order
-    atom_counts        : list[int]          — atoms per element
-    positions_cartesian: np.ndarray (N, 3)  — Cartesian coordinates in Å
-    positions_direct   : np.ndarray (N, 3)  — fractional coordinates
-    selective_dynamics : bool
-    flags              : np.ndarray or None  — per-atom T/F flags
-    labels             : list[str]          — per-atom comment labels
-    direct             : bool               — True for Direct coordinates, False for Cartesian
-    """
+def write_POSCAR(filepath, poscar, direct=True):
+    """Write a VASP5 POSCAR with an atom label (e.g. Mo01) after each position."""
+    digits = len(str(max(poscar["atom_counts"]))) + 1
+    labels = [f"{e}{i:0{digits}d}" for e, n in zip(poscar["elements"], poscar["atom_counts"])
+              for i in range(1, n + 1)]
+    positions = poscar["positions_direct"] if direct else poscar["positions_cartesian"]
 
     with open(filepath, 'w') as o:
         o.write("Generated by vaspNEB.py\n")
         o.write(f"   {1.0:.14f}\n")
-        for lattice in lattice_matrix:
-            o.write(f"   {lattice[0]:20.16f}  {lattice[1]:20.16f}  {lattice[2]:20.16f}\n")
-        o.write("   " + "    ".join(elements) + " \n")
-        o.write("     " + "    ".join(map(str, atom_counts)) + "\n")
-        if selective_dynamics:
+        for vector in poscar["lattice_matrix"]:
+            o.write("   " + "  ".join(f"{x:20.16f}" for x in vector) + "\n")
+        o.write("   " + "    ".join(poscar["elements"]) + " \n")
+        o.write("     " + "    ".join(map(str, poscar["atom_counts"])) + "\n")
+        if poscar["selective_dynamics"]:
             o.write("Selective dynamics\n")
         o.write("Direct\n" if direct else "Cartesian\n")
-        positions = positions_direct.copy() if direct else positions_cartesian.copy()
-        for i, position in enumerate(positions):
-            o.write(f"{position[0]:20.16f}{position[1]:20.16f}{position[2]:20.16f}")
-            if selective_dynamics:
-                o.write(f"   {flags[i, 0]:s}   {flags[i, 1]:s}   {flags[i, 2]:s}")
-            o.write(f"   {labels[i]:>6s}\n")
+        for i, (position, label) in enumerate(zip(positions, labels)):
+            o.write("".join(f"{x:20.16f}" for x in position))
+            if poscar["selective_dynamics"]:
+                o.write("".join(f"   {flag}" for flag in poscar["flags"][i]))
+            o.write(f"   {label:>6s}\n")
 
 
 def validate_POSCARs(initial, final):
-    """Validate that two POSCAR dictionaries describe the same system.
-
-    Checks element symbols, per-element atom counts, and warns when lattice
-    matrices differ (dynamic cell). Exits with an error message on any
-    structural mismatch.
-
-    Parameters
-    ----------
-    initial : dict — output of read_POSCAR for the initial image
-    final : dict — output of read_POSCAR for the final image
-
-    Returns
-    -------
-    dyn_cell : bool — True if lattice matrices differ between images
-    """
-
-    # Check species list
+    """Stop if the two structures have different atoms; return True if the cells differ."""
     if initial["elements"] != final["elements"]:
         print("ERROR! Element symbols do not match between the two POSCARs.")
         print(f"  Initial : {initial['elements']}")
         print(f"  Final   : {final['elements']}")
         exit(1)
-
-    # Check per-element atom counts
     if initial["atom_counts"] != final["atom_counts"]:
         print("ERROR! Atom counts do not match between the two POSCARs.")
-        for el, n1, n2 in zip(initial["elements"], initial["atom_counts"], final["atom_counts"]):
+        for element, n1, n2 in zip(initial["elements"], initial["atom_counts"], final["atom_counts"]):
             if n1 != n2:
-                print(f"  Element {el}: initial = {n1}, final = {n2}")
+                print(f"  Element {element}: initial = {n1}, final = {n2}")
         exit(1)
 
-    # Check total atom count (redundant but explicit)
-    if initial["total_atoms"] != final["total_atoms"]:
-        print("ERROR! Total atom counts do not match between the two POSCARs.")
-        print(f"  Initial : {initial['total_atoms']}")
-        print(f"  Final   : {final['total_atoms']}")
-        exit(1)
-
-    # Check lattice matrices — warn but allow (dynamic cell)
-    dynamic_cell = False
-    if not np.allclose(initial["lattice_matrix"], final["lattice_matrix"], atol=1e-6):
-        print("WARNING! Lattice matrices differ between the two POSCARs.")
-        print("  Dynamic cell interpolation will be applied.")
-        print("  Initial lattice (Å):")
-        for row in initial["lattice_matrix"]:
-            print(f"    {row[0]:12.8f}  {row[1]:12.8f}  {row[2]:12.8f}")
-        print("  Final lattice (Å):")
-        for row in final["lattice_matrix"]:
-            print(f"    {row[0]:12.8f}  {row[1]:12.8f}  {row[2]:12.8f}")
-        print("  I hope you know what you are doing.")
-        dynamic_cell = True
-
-    return dynamic_cell
+    if np.allclose(initial["lattice_matrix"], final["lattice_matrix"], atol=1e-6):
+        return False
+    print("WARNING! Lattice matrices differ between the two POSCARs.")
+    print("  Dynamic cell interpolation will be applied.")
+    for name, poscar in (("Initial", initial), ("Final", final)):
+        print(f"  {name} lattice (Å):")
+        for row in poscar["lattice_matrix"]:
+            print("    " + "  ".join(f"{x:12.8f}" for x in row))
+    print("  I hope you know what you are doing.")
+    return True
 
 
-def mic_displacement(positions_direct_i, positions_direct_f):
-    """Compute minimum-image-convention (MIC) displacements in fractional coordinates.
-
-    Each component is wrapped to (-0.5, 0.5], so every atom takes the shortest
-    path across any periodic boundary. Working in fractional coordinates keeps
-    the endpoints exact when the cell also changes (dynamic cell).
-
-    Parameters
-    ----------
-    positions_direct_i : np.ndarray (N, 3) — fractional positions of the initial image
-    positions_direct_f : np.ndarray (N, 3) — fractional positions of the final image
-
-    Returns
-    -------
-    displacement_direct : np.ndarray (N, 3) — MIC fractional displacement vectors
-    """
-
-    displacement_direct = positions_direct_f - positions_direct_i
-    displacement_direct -= np.round(displacement_direct)   # MIC wrap per atom independently
-
-    return displacement_direct
+def shortest_displacement(initial, final):
+    """Return the fractional displacement of every atom to its nearest final image."""
+    displacement = final["positions_direct"] - initial["positions_direct"]
+    displacement = displacement - np.round(displacement)
+    # In a skewed cell (e.g. hexagonal) a neighbouring image can be closer; 0 0 0 wins a tie
+    steps = (0, 1, -1, 2, -2)
+    images = displacement[:, np.newaxis, :] + np.array([[i, j, k] for i in steps for j in steps for k in steps])
+    lengths = np.linalg.norm(images @ initial["lattice_matrix"], axis=2)
+    return images[np.arange(len(images)), np.argmin(np.round(lengths, 6), axis=1)]
 
 
 def interpolate_linear(initial, final, n_images, dynamic_cell):
-    """Generate NEB images by linear interpolation in fractional coordinates with MIC.
-
-    For fixed-cell structures, all images share the initial lattice matrix.
-    For dynamic cell structures, the lattice matrix is also linearly
-    interpolated between the initial and final values.
-
-    Parameters
-    ----------
-    initial      : dict — read_POSCAR output for the initial image
-    final        : dict — read_POSCAR output for the final image
-    n_images     : int  — number of intermediate images (excluding endpoints)
-    dynamic_cell : bool — whether to interpolate the lattice matrix
-
-    Returns
-    -------
-    images : list[dict] — list of (n_images + 2) dicts, each with keys:
-        lattice_matrix   : np.ndarray (3, 3)
-        positions_direct : np.ndarray (N, 3)
+    """Return the lattice and the fractional positions (not wrapped) of every image,
+    endpoints included, on straight lines in fractional coordinates.
     """
-
-    total_frames = n_images + 2
-    lattice_matrix_initial = initial["lattice_matrix"]
-    lattice_matrix_final = final["lattice_matrix"]
-    positions_initial = initial["positions_direct"]
-
-    displacement_direct = mic_displacement(positions_initial, final["positions_direct"])
-
-    images = []
-    for k in range(total_frames):
-        t = k / (total_frames - 1)
-        lattice_k = lattice_matrix_initial + t * (lattice_matrix_final - lattice_matrix_initial) if dynamic_cell else lattice_matrix_initial.copy()
-        positions_direct_k = (positions_initial + t * displacement_direct) % 1.0
-        images.append({"lattice_matrix": lattice_k,
-                       "positions_direct": positions_direct_k})
-
-    return images
+    displacement = shortest_displacement(initial, final)
+    difference = final["lattice_matrix"] - initial["lattice_matrix"] if dynamic_cell else np.zeros((3, 3))
+    return [(initial["lattice_matrix"] + t * difference, initial["positions_direct"] + t * displacement)
+            for t in np.arange(n_images + 2) / (n_images + 1)]
 
 
-def interpolate_idpp(initial, final, n_images, dynamic_cell):
-    """Generate NEB images using the IDPP method (Image Dependent Pair Potential).
+def find_pairs(lattice_matrix, positions, cutoff):
+    """Return i, j and the integer shift of all pairs i < j within the cutoff (Å), with
+    vector = positions[i] - positions[j] - shift. A pair can occur with several shifts.
+    """
+    i, j = np.triu_indices(len(positions), k=1)
+    difference = positions[i] - positions[j]
+    nearest = np.round(difference)
+    # Image n can only be within the cutoff if |n_k| <= cutoff |b_k| + 0.5 (b = reciprocal vectors)
+    n_max = (cutoff * np.linalg.norm(np.linalg.inv(lattice_matrix), axis=0) + 0.5).astype(int)
+    pairs = []
+    for image in np.indices(2 * n_max + 1).reshape(3, -1).T - n_max:
+        shift = nearest + image
+        keep = np.linalg.norm((difference - shift) @ lattice_matrix, axis=1) < cutoff
+        pairs.append((i[keep], j[keep], shift[keep]))
+    return [np.concatenate(x) for x in zip(*pairs)]
 
-    IDPP minimises a cost function based on pairwise inter-atomic distances
-    so that the initial path better resembles the true reaction pathway.
-    This reduces the number of NEB iterations required in practice.
-    All pair distances use the minimum-image convention, and the cost is
-    minimised image by image with its analytic gradient.
 
-    Reference: Smidstrup et al., J. Chem. Phys. 140, 214106 (2014).
+def interpolate_idpp(initial, images, cutoff=8.0, max_step=0.2):
+    """Improve the linear images with the image dependent pair potential (IDPP).
+
+    Every intermediate image minimises the sum over atom pairs of (d - d_target)^2 / d^4,
+    where d_target is interpolated between the endpoint distances. All periodic images of a
+    pair within the cutoff (Å) count, so no image is chosen or switched along the path.
+    Atoms move at most max_step (Å) at a time: a long step can carry an atom out of reach,
+    where this potential goes to zero. Coordinates flagged F in the initial POSCAR
+    stay on the linear path.
+
+    Reference: Smidstrup et al., J. Chem. Phys. 140, 214106 (2014),
                https://doi.org/10.1063/1.4878664
-
-    For dynamic cell cases the method falls back to linear cell interpolation
-    while applying IDPP only to the atomic coordinates.
-
-    Selective Dynamics flags of the initial POSCAR are respected: the cost is
-    minimised over the fractional coordinates flagged T only, so coordinates
-    flagged F stay on the linear path (unchanged when both endpoints agree).
-
-    Parameters
-    ----------
-    initial      : dict — read_POSCAR output for the initial image
-    final        : dict — read_POSCAR output for the final image
-    n_images     : int  — number of intermediate images (excluding endpoints)
-    dynamic_cell : bool — whether to interpolate the lattice matrix
-
-    Returns
-    -------
-    images : list[dict] — list of (n_images + 2) dicts, each with keys:
-        lattice_matrix   : np.ndarray (3, 3)
-        positions_direct : np.ndarray (N, 3)
     """
-
     try:
         from scipy.optimize import minimize
     except ImportError:
         print("WARNING! SciPy not found. Falling back to linear interpolation.")
-        return interpolate_linear(initial, final, n_images, dynamic_cell)
+        return images
 
-    total_frames = n_images + 2
-    lattice_matrix_initial = initial["lattice_matrix"]
-    lattice_matrix_final = final["lattice_matrix"]
-    positions_initial = initial["positions_direct"]
-    n_atoms = initial["total_atoms"]
-
-    # Linearly interpolated lattices and MIC-continuous linear path (seed)
-    displacement_direct = mic_displacement(positions_initial, final["positions_direct"])
-    lattices = []
-    linear_cartesian = []
-    for k in range(total_frames):
-        t = k / (total_frames - 1)
-        lattice_matrix_k = lattice_matrix_initial + t * (lattice_matrix_final - lattice_matrix_initial) if dynamic_cell else lattice_matrix_initial.copy()
-        lattices.append(lattice_matrix_k)
-        linear_cartesian.append((positions_initial + t * displacement_direct) @ lattice_matrix_k)
-
-    def pair_vectors(cart, lattice_matrix):
-        """Return MIC pair vectors r_i - r_j, shape (N, N, 3), in Å."""
-        diff_direct = (cart[:, np.newaxis, :] - cart[np.newaxis, :, :]) @ np.linalg.inv(lattice_matrix)
-        diff_direct -= np.round(diff_direct)
-        return diff_direct @ lattice_matrix
-
-    def pair_distances(cart, lattice_matrix):
-        """Return MIC pair distances, shape (N, N), with 1.0 on the diagonal."""
-        d = np.sqrt(np.sum(pair_vectors(cart, lattice_matrix) ** 2, axis=-1))
-        np.fill_diagonal(d, 1.0)
-        return d
-
-    # Target distances: linear interpolation of endpoint MIC distances
-    d_ini = pair_distances(linear_cartesian[0], lattices[0])
-    d_fin = pair_distances(linear_cartesian[-1], lattices[-1])
-
-    # IDPP cost (Smidstrup et al.): sum over atom pairs of (d - d_target)^2 / d^4, with analytic gradient
-    off_diagonal = ~np.eye(n_atoms, dtype=bool)
-
-    # Selective Dynamics: optimise only the fractional coordinates flagged T
+    free = np.ones((initial["total_atoms"], 3), dtype=bool)
     if initial["selective_dynamics"]:
-        free = np.char.upper(np.char.strip(initial["flags"].astype(str))) != 'F'
-    else:
-        free = np.ones((n_atoms, 3), dtype=bool)
+        free = np.char.upper(initial["flags"]) != 'F'
     if not free.all():
         print(f"REMIND! {np.count_nonzero(~free)} coordinate(s) flagged F in Selective dynamics "
               "are kept on the linear path during IDPP.")
+        if not free.any():
+            return images
 
-    def idpp_cost_cartesian(cart, d_target, lattice_matrix):
-        vectors = pair_vectors(cart, lattice_matrix)
-        d = np.sqrt(np.sum(vectors ** 2, axis=-1))
-        np.fill_diagonal(d, 1.0)
-        residual = np.where(off_diagonal, d - d_target, 0.0)
-        cost = 0.5 * np.sum(residual ** 2 / d ** 4)
-        d_cost = residual / d ** 4 - 2.0 * residual ** 2 / d ** 5   # derivative of each pair term w.r.t. d
-        gradient = 2.0 * np.sum((d_cost / d)[:, :, np.newaxis] * vectors, axis=1)
-        return cost, gradient
+    def idpp_cost(x, positions, lattice_matrix, i, j, shift, target):
+        """Return the cost and its gradient for the free fractional coordinates x."""
+        positions = positions.copy()
+        positions[free] = x
+        vectors = (positions[i] - positions[j] - shift) @ lattice_matrix
+        d = np.linalg.norm(vectors, axis=1)
+        residual = d - target
+        slope = 2 * residual / d ** 4 - 4 * residual ** 2 / d ** 5
+        forces = (slope / d)[:, np.newaxis] * vectors
+        gradient = np.zeros_like(positions)
+        np.add.at(gradient, i, forces)
+        np.add.at(gradient, j, -forces)
+        return np.sum(residual ** 2 / d ** 4), (gradient @ lattice_matrix.T)[free]
 
-    def idpp_cost(x_free, frac_seed, d_target, lattice_matrix):
-        """IDPP cost and gradient as a function of the free fractional coordinates."""
-        frac = frac_seed.copy()
-        frac[free] = x_free
-        cost, gradient_cartesian = idpp_cost_cartesian(frac @ lattice_matrix, d_target, lattice_matrix)
-        gradient_direct = gradient_cartesian @ lattice_matrix.T   # chain rule: dr/df = lattice
-        return cost, gradient_direct[free]
-
-    images = []
-    for k in range(total_frames):
-        lattice_matrix_k = lattices[k]
-        cartesian_k = linear_cartesian[k]
-        if 0 < k < total_frames - 1 and free.any():
-            t = k / (total_frames - 1)
-            d_target = d_ini + t * (d_fin - d_ini)
-            frac_seed = positions_initial + t * displacement_direct
-            result = minimize(idpp_cost, frac_seed[free], args=(frac_seed, d_target, lattice_matrix_k),
-                              jac=True, method='L-BFGS-B',
-                              options={'maxiter': 1000, 'ftol': 1e-10, 'gtol': 1e-6})
-            frac_k = frac_seed.copy()
-            frac_k[free] = result.x
-            cartesian_k = frac_k @ lattice_matrix_k
-        positions_direct_k = cartesian_to_direct(lattice_matrix_k, cartesian_k)
-        images.append({"lattice_matrix": lattice_matrix_k,
-                       "positions_direct": positions_direct_k})
-
-    return images
-
-
-def define_dir(total_frames):
-    """Generate directory names for the images based on the number of intermediate images.
-
-    The directories are named '00', '01', ..., with zero-padding to ensure proper sorting.
-    The total number of images (including endpoints) must not exceed 100.
-
-    Parameters
-    ----------
-    total_frames : int — total number of images (including endpoints)
-
-    Returns
-    -------
-    dir_names : list[str] — list of directory names for all images including endpoints
-    """
-
-    dir_names = [f"{str(k).zfill(2)}" for k in range(total_frames)]
-
-    return dir_names
+    improved = [images[0]]
+    for k, (lattice_matrix, positions) in enumerate(images[1:-1], start=1):
+        i, j, shift = find_pairs(lattice_matrix, positions, cutoff)
+        start, end = (np.linalg.norm((p[i] - p[j] - shift) @ lattice, axis=1) for lattice, p in (images[0], images[-1]))
+        target = start + k / (len(images) - 1) * (end - start)
+        step = (max_step * np.linalg.norm(np.linalg.inv(lattice_matrix), axis=0) * np.ones_like(positions))[free]
+        x = positions[free]
+        for _ in range(100):
+            x_old = x
+            x = minimize(idpp_cost, x, args=(positions, lattice_matrix, i, j, shift, target), jac=True,
+                         method='L-BFGS-B', bounds=np.column_stack([x - step, x + step]),
+                         options={'maxiter': 1000, 'ftol': 1e-12, 'gtol': 1e-8}).x
+            if (np.abs(x - x_old) < 0.99 * step).all():
+                break
+        displacement = np.zeros_like(positions)
+        displacement[free] = x - positions[free]
+        # Remove a drift of the whole structure along the axes where every atom is free
+        displacement -= np.where(free.all(axis=0), displacement.mean(axis=0), 0.0)
+        improved.append((lattice_matrix, positions + displacement))
+    return improved + [images[-1]]
 
 
 def main():
-    """Parse arguments, validate POSCARs, interpolate, and write image folders."""
-
+    """Read the endpoints, interpolate, and write the image folders."""
     if '-h' in argv or '--help' in argv or len(argv) < 4:
         usage()
-
-    poscar_initial = argv[1]
-    poscar_final = argv[2]
 
     try:
         n_images = int(argv[3])
     except ValueError:
         print("ERROR! N_images must be an integer.")
         exit(1)
-
     if n_images < 1:
         print("ERROR! N_images must be at least 1.")
         exit(1)
-
     if n_images > 98:
         print("ERROR! N_images must not exceed 98 (directories 00-99).")
         exit(1)
 
-    total_frames = n_images + 2
-    use_idpp = '-linear' not in argv
+    print(f"\nReading {argv[1]} ...")
+    initial = read_POSCAR(argv[1])
+    print(f"Reading {argv[2]} ...")
+    final = read_POSCAR(argv[2])
 
-    # Read POSCARs
-    print(f"\nReading {poscar_initial} ...")
-    initial = read_POSCAR(poscar_initial)
-    print(f"Reading {poscar_final} ...")
-    final = read_POSCAR(poscar_final)
-
-    # Validate
     print("\nValidating structures ...")
     dynamic_cell = validate_POSCARs(initial, final)
 
-    # Interpolate
-    method = "IDPP" if use_idpp else "Linear"
+    method = "Linear" if '-linear' in argv else "IDPP"
     print(f"\nInterpolating {n_images} intermediate image(s) using {method} method ...")
-    if use_idpp:
-        images = interpolate_idpp(initial, final, n_images, dynamic_cell)
-    else:
-        images = interpolate_linear(initial, final, n_images, dynamic_cell)
+    images = interpolate_linear(initial, final, n_images, dynamic_cell)
+    if method == "IDPP":
+        images = interpolate_idpp(initial, images)
 
-    labels = define_labels(initial["elements"], initial["atom_counts"])
-
-    # Write image directories
     print("\nWriting image directories ...")
-    dir_names = define_dir(total_frames)
-    for dir_name, image in zip(dir_names, images):
-        if not os.path.isdir(dir_name):
-            os.mkdir(dir_name)
-        write_POSCAR(os.path.join(dir_name, "POSCAR"), image["lattice_matrix"], initial["elements"], initial["atom_counts"],
-                     direct_to_cartesian(image["lattice_matrix"], image["positions_direct"]), image["positions_direct"],
-                     initial["selective_dynamics"],
-                     initial["flags"], labels)
+    for k, (lattice_matrix, positions) in enumerate(images):
+        os.makedirs(f"{k:02d}", exist_ok=True)
+        positions_direct = positions % 1.0
+        write_POSCAR(os.path.join(f"{k:02d}", "POSCAR"), {**initial,
+                                                          "lattice_matrix":      lattice_matrix,
+                                                          "positions_cartesian": positions_direct @ lattice_matrix,
+                                                          "positions_direct":    positions_direct})
 
     print("\nOK, all set up here.")
-    print(f"For later analysis, put OUTCARs in folders {dir_names[0]} and {dir_names[-1]}.")
+    print(f"For later analysis, put OUTCARs in folders 00 and {n_images + 1:02d}.")
 
 
 if __name__ == "__main__":
