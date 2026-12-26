@@ -43,906 +43,6 @@ _ELEMENT_SYMBOLS = [
 ]
 
 
-def read_kappa(file, key, threshold=None, abs_value=False):
-    """Read a dataset from an open HDF5 file and optionally suppress numerical noise.
-
-    Parameters
-    ----------
-    file      : h5py.File
-        Open HDF5 file object.
-    key       : str
-        Dataset name to read.
-    threshold : float or None
-        If given, values satisfying the condition are set to zero.
-        When abs_value=False : condition is values < threshold  (positive noise)
-        When abs_value=True  : condition is |values| < threshold (±noise)
-    abs_value : bool
-        Use absolute-value comparison for the threshold condition.
-
-    Returns
-    -------
-    numpy.ndarray or None
-        Array of dataset values with noise suppressed, or None if key not found.
-    """
-    if key not in file:
-        return None
-    values = file[key][()]
-    if threshold is not None:
-        condition = np.abs(values) < threshold if abs_value else values < threshold
-        return np.where(condition, 0.0, values)
-    return values
-
-
-# ── Column headers (preserved exactly from original script) ───────────────────
-TENSOR_HEADER     = "#  T(K)        xx          yy          zz          yz          xz          xy"
-FREQ_HEADER       = "#  Frequency(THz) xx            yy             zz           yz            xz            xy"
-MFP_HEADER        = "#        MFP(A)       xx            yy            zz            yz            xz            xy"
-GV_HEADER         = "#  Frequency(THz)    x               y               z"
-GV_AMP_HEADER     = "#  Frequency(THz)    |v|"
-GAMMA_HEADER      = "#  Frequency(THz) Gamma(ps-1)"
-TAU_HEADER        = "#  Frequency(THz)    Tau(ps)"
-CV_HEADER         = "#  T(K)    Cv(eV/K)"
-GRUN_HEADER       = "#  Frequency(THz) Gruneisen"
-TAU_TENSOR_HEADER = "#  T(K)           xx            yy            zz            yz            xz            xy"
-TAU_TEMP_HEADER   = "#  T(K)          Tau(ps)"
-PP_HEADER         = "#   Frequency(THz)  PP(eV^2)"
-
-SPECTRAL_BINS = 200  # bins for derivative_* files (uniform in frequency, log-spaced in MFP)
-
-
-def outpath(kappa_input_file, tag):
-    """Build an output .dat filename from the kappa HDF5 input filename.
-
-    Replaces the 'kappa' token in the filename with the given tag and
-    changes the '.hdf5' extension to '.dat'. Only the file name is used, so
-    output files are always written to the current directory (the same place
-    as the per-temperature T*K folders), even if the input is given with a path.
-
-    Example
-    -------
-    outpath('kappa-m111111.hdf5', 'KappaVsT') → 'KappaVsT-m111111.dat'
-    outpath('run1/kappa-m111111.hdf5', 'KappaVsT') → 'KappaVsT-m111111.dat'
-
-    Parameters
-    ----------
-    kappa_input_file : str
-        Original kappa HDF5 filename (e.g. 'kappa-m404040.hdf5').
-    tag              : str
-        Replacement token for 'kappa' (e.g. 'KappaVsT', 'GvVsFrequency').
-
-    Returns
-    -------
-    str
-        Output filename with the tag substituted and extension changed to .dat.
-    """
-    stem = os.path.splitext(os.path.basename(kappa_input_file))[0]
-    return stem.replace('kappa', tag, 1) + '.dat'
-
-
-def compute_kappa_variant(mode_kappa, weight, temperature, frequency, mean_freepath, kappa_ref):
-    """Compute all derived quantities for one kappa variant (LBTE, RTA, Wigner, etc.).
-
-    Produces the weight-normalized modal kappa, acoustic/optical branch decomposition,
-    cumulative kappa sorted by frequency and mean free path, their spectral derivatives,
-    and the per-mode percentage contribution to the total kappa.
-
-    Parameters
-    ----------
-    mode_kappa    : ndarray, shape (nT, nQpt, nBand, 6)
-        Modal kappa tensor for this variant.
-    weight        : ndarray, shape (nQpt,)
-        q-point integration weights.
-    temperature   : ndarray, shape (nT,)
-        Temperature values in K.
-    frequency     : ndarray, shape (nQpt, nBand)
-        Phonon frequencies in THz.
-    mean_freepath : ndarray, shape (nT, nQpt, nBand)
-        Phonon mean free path in Angstrom.
-    kappa_ref     : ndarray, shape (nT, 6)
-        Total kappa tensor used as denominator for percentage contribution.
-
-    Returns
-    -------
-    mk_weight    : ndarray, shape (nT, nQpt, nBand, 6)
-        Weight-normalized modal kappa  (mode_kappa / weight.sum()).
-    branch       : ndarray, shape (nT, 4, 6)
-        Kappa summed into 3 acoustic branches + 1 optical-sum branch.
-    cum_freq     : ndarray, shape (nT, nQpt*nBand, 6)
-        Cumulative kappa sorted by ascending frequency.
-    deriv_freq   : ndarray, shape (nT, SPECTRAL_BINS, 6)
-        Spectral kappa density d(kappa) / d(frequency) in W/m-K/THz.
-    freq_grid    : ndarray, shape (SPECTRAL_BINS,)
-        Bin centres of deriv_freq (THz).
-    cum_mfp      : ndarray, shape (nT, nQpt*nBand, 6)
-        Cumulative kappa sorted by ascending mean free path.
-    deriv_mfp    : ndarray, shape (nT, SPECTRAL_BINS, 6)
-        Spectral kappa density d(kappa) / d(MFP) in W/m-K/Å.
-    mfp_grid     : ndarray, shape (nT, SPECTRAL_BINS)
-        Bin centres of deriv_mfp (Å, geometric mean of the log-spaced edges).
-    contrib_all  : ndarray, shape (nT, nBand, 6)
-        Per-mode percentage contribution to kappa (all bands individually).
-    contrib      : ndarray, shape (nT, 4, 6)
-        Per-mode percentage contribution (3 acoustic + optical sum).
-    """
-    w  = weight.sum()
-    nT = len(temperature)
-
-    mk_weight = mode_kappa / w
-
-    branch = np.concatenate((
-        mk_weight.sum(axis=1)[:, :3, :],
-        mk_weight.sum(axis=1)[:, 3:, :].sum(axis=1, keepdims=True)
-    ), axis=1)
-
-    mk_flat   = mk_weight.reshape(nT, -1, 6)
-    freq_flat = frequency.flatten()
-
-    freq_order = np.argsort(freq_flat)
-    cum_freq = np.cumsum(mk_flat[:, freq_order, :], axis=1)
-
-    # Spectral density: modal kappa binned on a uniform frequency grid, divided by the bin width
-    freq_edges = np.linspace(min(freq_flat.min(), 0.0), freq_flat.max(), SPECTRAL_BINS + 1)
-    freq_grid  = 0.5 * (freq_edges[1:] + freq_edges[:-1])
-    bins = np.clip(np.searchsorted(freq_edges, freq_flat, side='right') - 1, 0, SPECTRAL_BINS - 1)
-    deriv_freq = np.zeros((SPECTRAL_BINS, nT, 6))
-    np.add.at(deriv_freq, bins, mk_flat.transpose(1, 0, 2))
-    deriv_freq = deriv_freq.transpose(1, 0, 2) / np.diff(freq_edges)[np.newaxis, :, np.newaxis]
-
-    mfp_flat  = mean_freepath.reshape(nT, -1)
-    mfp_order = np.argsort(mfp_flat, axis=1)
-    cum_mfp = np.cumsum(
-        np.take_along_axis(mk_flat, mfp_order[:, :, np.newaxis], axis=1),
-        axis=1)
-
-    # Same on a log-spaced MFP grid per temperature; MFP = 0 modes (tau = 0) carry no kappa
-    deriv_mfp = np.zeros((nT, SPECTRAL_BINS, 6))
-    mfp_grid  = np.zeros((nT, SPECTRAL_BINS))
-    for t in range(nT):
-        positive = mfp_flat[t] > 0.0
-        if not positive.any():
-            continue
-        mfp_edges = np.geomspace(mfp_flat[t, positive].min(),
-                                 mfp_flat[t, positive].max() * (1.0 + 1e-12), SPECTRAL_BINS + 1)
-        mfp_grid[t] = np.sqrt(mfp_edges[1:] * mfp_edges[:-1])
-        bins = np.clip(np.searchsorted(mfp_edges, mfp_flat[t, positive], side='right') - 1,
-                       0, SPECTRAL_BINS - 1)
-        np.add.at(deriv_mfp[t], bins, mk_flat[t, positive])
-        deriv_mfp[t] /= np.diff(mfp_edges)[:, np.newaxis]
-
-    safe_kappa = np.where(np.abs(kappa_ref) < 1e-12, np.nan, kappa_ref)
-    contrib_all = np.nan_to_num(
-        mk_weight.sum(axis=1) / safe_kappa[:, np.newaxis, :] * 100.0,
-        nan=0.0)
-    contrib = np.concatenate((
-        contrib_all[:, :3, :],
-        contrib_all[:, 3:, :].sum(axis=1, keepdims=True)
-    ), axis=1)
-
-    return (mk_weight, branch, cum_freq, deriv_freq, freq_grid, cum_mfp, deriv_mfp, mfp_grid,
-            contrib_all, contrib)
-
-
-def write_tensor_vs_temperature(filepath, kappa_arr, temperature):
-    """Write a 6-component kappa tensor (xx yy zz yz xz xy) vs temperature.
-
-    Parameters
-    ----------
-    filepath    : str
-        Output file path.
-    kappa_arr   : ndarray, shape (nT, 6)
-        Thermal conductivity tensor components for each temperature.
-    temperature : ndarray, shape (nT,)
-        Temperature values in K.
-    """
-    with open(filepath, 'w') as o:
-        o.write("# Thermal conductivity(W/m-K) vs Temperature\n")
-        o.write(TENSOR_HEADER + "\n")
-        for temp, k in zip(temperature, kappa_arr):
-            o.write(f"{temp:>7.1f}   {k[0]:>10.3f}  {k[1]:>10.3f}  {k[2]:>10.3f}  {k[3]:>10.3f}  {k[4]:>10.3f}  {k[5]:>10.3f}\n")
-        o.write("\n")
-
-
-def write_band_tensor_vs_temperature(filepath, kappa_branch, temperature):
-    """Write per-phonon-branch kappa tensor vs temperature.
-
-    The first 3 branches are written individually (acoustic modes).
-    All remaining optical branches are summed into a single entry before calling
-    this function via compute_kappa_variant.
-
-    Parameters
-    ----------
-    filepath     : str
-        Output file path.
-    kappa_branch : ndarray, shape (nT, nBand, 6)
-        Per-branch thermal conductivity tensor.
-    temperature  : ndarray, shape (nT,)
-        Temperature values in K.
-    """
-    with open(filepath, 'w') as o:
-        o.write("# Thermal conductivity(W/m-K) vs Temperature\n")
-        o.write("# Sum all optical branch to one\n")
-        for band_index in range(kappa_branch.shape[1]):
-            o.write(f"\n# Band-Index: {band_index + 1}\n")
-            o.write(TENSOR_HEADER + "\n")
-            for temp, k in zip(temperature, kappa_branch[:, band_index, :]):
-                o.write(f"{temp:>7.1f}   {k[0]:>10.3f}  {k[1]:>10.3f}  {k[2]:>10.3f}  {k[3]:>10.3f}  {k[4]:>10.3f}  {k[5]:>10.3f}\n")
-            o.write("\n")
-
-
-def write_contribution_vs_temperature(filepath, contribute, temperature):
-    """Write per-mode percentage contribution to kappa vs temperature.
-
-    Parameters
-    ----------
-    filepath       : str
-        Output file path.
-    contribute     : ndarray, shape (nT, nBand, 6)
-        Percentage contribution of each phonon branch to the total kappa tensor.
-    temperature    : ndarray, shape (nT,)
-        Temperature values in K.
-    """
-    with open(filepath, 'w') as o:
-        o.write("# Contributed thermal conductivity(%) vs Temperature\n")
-        for band_index in range(contribute.shape[1]):
-            o.write(f"\n# Band-Index: {band_index + 1}\n")
-            o.write(TENSOR_HEADER + "\n")
-            for temp, k in zip(temperature, contribute[:, band_index, :]):
-                o.write(f"{temp:>7.1f}   {k[0]:>10.3f}  {k[1]:>10.3f}  {k[2]:>10.3f}  {k[3]:>10.3f}  {k[4]:>10.3f}  {k[5]:>10.3f}\n")
-            o.write("\n")
-
-
-def write_mode_vs_frequency(filepath, frequency, mode_weight, temp_index):
-    """Write modal kappa (W/m-K per mode) vs phonon frequency at one temperature.
-
-    Parameters
-    ----------
-    filepath    : str
-        Output file path.
-    frequency   : ndarray, shape (nQpt, nBand)
-        Phonon frequencies in THz.
-    mode_weight : ndarray, shape (nT, nQpt, nBand, 6)
-        Weight-normalized modal kappa tensor.
-    temp_index  : int
-        Index into the temperature axis to extract.
-    """
-    with open(filepath, 'w') as o:
-        o.write("# Thermal conductivity(W/m-K) vs Frequency\n")
-        for band_index in range(frequency.shape[1]):
-            o.write(f"\n# Band-Index: {band_index + 1}\n")
-            o.write(FREQ_HEADER + "\n")
-            for freq, k in zip(frequency[:, band_index],
-                               mode_weight[temp_index, :, band_index, :]):
-                o.write(f" {freq:>10.5f}  {k[0]:>10.3f}  {k[1]:>10.3f}  {k[2]:>10.3f}  {k[3]:>10.3f}  {k[4]:>10.3f}  {k[5]:>10.3f}\n")
-        o.write("\n")
-
-
-def write_mode_vs_mfp(filepath, mean_freepath, mode_weight, temp_index):
-    """Write modal kappa (W/m-K per mode) vs mean free path at one temperature.
-
-    Parameters
-    ----------
-    filepath      : str
-        Output file path.
-    mean_freepath : ndarray, shape (nT, nQpt, nBand)
-        Phonon mean free path in Angstrom.
-    mode_weight   : ndarray, shape (nT, nQpt, nBand, 6)
-        Weight-normalized modal kappa tensor.
-    temp_index    : int
-        Index into the temperature axis to extract.
-    """
-    with open(filepath, 'w') as o:
-        o.write("# Thermal conductivity(W/m-K) vs Mean free path\n")
-        for band_index in range(mean_freepath.shape[2]):
-            o.write(f"\n# Band-Index: {band_index + 1}\n")
-            o.write(MFP_HEADER + "\n")
-            for mfp, k in zip(mean_freepath[temp_index, :, band_index],
-                              mode_weight[temp_index, :, band_index, :]):
-                o.write(f" {mfp:>14.4f}  {k[0]:>10.3f}  {k[1]:>10.3f}  {k[2]:>10.3f}  {k[3]:>10.3f}  {k[4]:>10.3f}  {k[5]:>10.3f}\n")
-        o.write("\n")
-
-
-def write_nomode_vs_frequency(filepath, sorted_frequency, data, temp_index,
-                              title="# Thermal conductivity(W/m-K) vs Frequency", sci=False):
-    """Write cumulative or derivative kappa vs frequency (sorted ascending) at one temperature.
-
-    Both the cumulative kappa and its spectral derivative (d kappa / d freq)
-    are written using this same function — the caller passes the appropriate array.
-
-    Parameters
-    ----------
-    filepath         : str
-        Output file path.
-    sorted_frequency : ndarray, shape (N,)
-        Frequencies in ascending order (THz): all modes, or the bin centres for the derivative.
-    data             : ndarray, shape (nT, N, 6)
-        Cumulative (or derivative) kappa tensor, matching sorted_frequency.
-    temp_index       : int
-        Index into the temperature axis to extract.
-    title            : str
-        First header line (quantity and unit).
-    sci              : bool
-        Write values as %12.4e (spectral densities can be far below 0.001).
-    """
-    with open(filepath, 'w') as o:
-        o.write(title + "\n")
-        o.write(FREQ_HEADER + "\n")
-        for freq, k in zip(sorted_frequency, data[temp_index]):
-            if sci:
-                o.write(f" {freq:>10.5f}" + "".join(f"  {x:>12.4e}" for x in k) + "\n")
-            else:
-                o.write(f" {freq:>10.5f}  {k[0]:>10.3f}  {k[1]:>10.3f}  {k[2]:>10.3f}  {k[3]:>10.3f}  {k[4]:>10.3f}  {k[5]:>10.3f}\n")
-        o.write("\n")
-
-
-def write_nomode_vs_mfp(filepath, sorted_mfp, data, temp_index,
-                        title="# Thermal conductivity(W/m-K) vs Mean free path", sci=False):
-    """Write cumulative kappa vs mean free path (sorted ascending) at one temperature.
-
-    Both the cumulative kappa and its spectral derivative (d kappa / d MFP)
-    are written using this same function — the caller passes the appropriate array.
-
-    Parameters
-    ----------
-    filepath    : str
-        Output file path.
-    sorted_mfp  : ndarray, shape (nT, N)
-        Mean free paths in ascending order per temperature (Angstrom): all modes,
-        or the bin centres for the derivative.
-    data        : ndarray, shape (nT, N, 6)
-        Cumulative (or derivative) kappa tensor, matching sorted_mfp.
-    temp_index  : int
-        Index into the temperature axis to extract.
-    title       : str
-        First header line (quantity and unit).
-    sci         : bool
-        Write values as %12.4e (spectral densities can be far below 0.001).
-    """
-    with open(filepath, 'w') as o:
-        o.write(title + "\n")
-        o.write(MFP_HEADER + "\n")
-        for mfp, k in zip(sorted_mfp[temp_index], data[temp_index]):
-            if sci:
-                o.write(f" {mfp:>14.4f}" + "".join(f"  {x:>12.4e}" for x in k) + "\n")
-            else:
-                o.write(f" {mfp:>14.4f}  {k[0]:>10.3f}  {k[1]:>10.3f}  {k[2]:>10.3f}  {k[3]:>10.3f}  {k[4]:>10.3f}  {k[5]:>10.3f}\n")
-        o.write("\n")
-
-
-def write_scattering_rate_vs_frequency(filepath, frequency, gamma, temp_index):
-    """Write phonon scattering rate (linewidth) vs frequency at one temperature.
-
-    Parameters
-    ----------
-    filepath   : str
-        Output file path.
-    frequency  : ndarray, shape (nQpt, nBand)
-        Phonon frequencies in THz.
-    gamma      : ndarray, shape (nT, nQpt, nBand)
-        Phonon linewidths (scattering rates) in ps⁻¹.
-    temp_index : int
-        Index into the temperature axis to extract.
-    """
-    with open(filepath, 'w') as o:
-        o.write("# Scattering rate vs Frequency\n")
-        for band_index in range(frequency.shape[1]):
-            o.write(f"\n# Band-Index: {band_index + 1}\n")
-            o.write(GAMMA_HEADER + "\n")
-            for freq, g in zip(frequency[:, band_index],
-                               gamma[temp_index, :, band_index]):
-                o.write(f" {freq:>10.5f}   {g:>14.4e}\n")
-        o.write("\n")
-
-
-def write_lifetime_vs_frequency(filepath, frequency, tau, temp_index):
-    """Write phonon lifetime vs frequency at one temperature.
-
-    Lifetime tau = 1 / (2 * 2π * gamma).
-
-    Parameters
-    ----------
-    filepath   : str
-        Output file path.
-    frequency  : ndarray, shape (nQpt, nBand)
-        Phonon frequencies in THz.
-    tau        : ndarray, shape (nT, nQpt, nBand)
-        Phonon lifetimes in ps.
-    temp_index : int
-        Index into the temperature axis to extract.
-    """
-    with open(filepath, 'w') as o:
-        o.write("# Lifetime vs Frequency\n")
-        for band_index in range(frequency.shape[1]):
-            o.write(f"\n# Band-Index: {band_index + 1}\n")
-            o.write(TAU_HEADER + "\n")
-            for freq, t in zip(frequency[:, band_index],
-                               tau[temp_index, :, band_index]):
-                o.write(f" {freq:>10.5f}  {t:>14.4f}\n")
-        o.write("\n")
-
-
-def write_group_velocity(filepath, frequency, group_velocity):
-    """Write phonon group velocity vector (vx, vy, vz) vs frequency.
-
-    Temperature-independent quantity.
-
-    Parameters
-    ----------
-    filepath       : str
-        Output file path.
-    frequency      : ndarray, shape (nQpt, nBand)
-        Phonon frequencies in THz.
-    group_velocity : ndarray, shape (nQpt, nBand, 3)
-        Group velocity Cartesian components in km/s.
-    """
-    with open(filepath, 'w') as o:
-        o.write("# Group Velocity(km/s) vs Frequency\n")
-        for band_index in range(frequency.shape[1]):
-            o.write(f"\n# Band-Index: {band_index + 1}\n")
-            o.write(GV_HEADER + "\n")
-            for freq, gv in zip(frequency[:, band_index],
-                                group_velocity[:, band_index, :]):
-                o.write(f" {freq:>10.5f}  {gv[0]:>14.4f}  {gv[1]:>14.4f}  {gv[2]:>14.4f}\n")
-        o.write("\n")
-
-
-def write_group_velocity_amplitude(filepath, frequency, group_velocity_amp):
-    """Write phonon group velocity amplitude |v| vs frequency.
-
-    Temperature-independent quantity.
-
-    Parameters
-    ----------
-    filepath           : str
-        Output file path.
-    frequency          : ndarray, shape (nQpt, nBand)
-        Phonon frequencies in THz.
-    group_velocity_amp : ndarray, shape (nQpt, nBand)
-        Group velocity amplitude |v| = norm(vx, vy, vz) in km/s.
-    """
-    with open(filepath, 'w') as o:
-        o.write("# Group Velocity amplitude(km/s) vs Frequency\n")
-        for band_index in range(frequency.shape[1]):
-            o.write(f"\n# Band-Index: {band_index + 1}\n")
-            o.write(GV_AMP_HEADER + "\n")
-            for freq, amp in zip(frequency[:, band_index],
-                                 group_velocity_amp[:, band_index]):
-                o.write(f" {freq:>10.5f}  {amp:>14.4f}\n")
-        o.write("\n")
-
-
-def write_scattering_rate_vs_frequency_notemp(filepath, frequency, gamma):
-    """Write temperature-independent scattering rate vs frequency.
-
-    Used for isotope scattering (--isotope flag), which does not
-    depend on temperature and has shape (nQpt, nBand).
-
-    Parameters
-    ----------
-    filepath  : str
-        Output file path.
-    frequency : ndarray, shape (nQpt, nBand)
-        Phonon frequencies in THz.
-    gamma     : ndarray, shape (nQpt, nBand)
-        Scattering rates in ps⁻¹ (no temperature axis).
-    """
-    with open(filepath, 'w') as o:
-        o.write("# Scattering rate vs Frequency\n")
-        for band_index in range(frequency.shape[1]):
-            o.write(f"\n# Band-Index: {band_index + 1}\n")
-            o.write(GAMMA_HEADER + "\n")
-            for freq, g in zip(frequency[:, band_index], gamma[:, band_index]):
-                o.write(f" {freq:>10.5f}   {g:>14.4e}\n")
-        o.write("\n")
-
-
-def write_lifetime_vs_frequency_notemp(filepath, frequency, tau):
-    """Write temperature-independent phonon lifetime vs frequency.
-
-    Used for isotope scattering (--isotope flag), which does not
-    depend on temperature and has shape (nQpt, nBand).
-
-    Parameters
-    ----------
-    filepath  : str
-        Output file path.
-    frequency : ndarray, shape (nQpt, nBand)
-        Phonon frequencies in THz.
-    tau       : ndarray, shape (nQpt, nBand)
-        Phonon lifetimes in ps (no temperature axis).
-    """
-    with open(filepath, 'w') as o:
-        o.write("# Lifetime vs Frequency\n")
-        for band_index in range(frequency.shape[1]):
-            o.write(f"\n# Band-Index: {band_index + 1}\n")
-            o.write(TAU_HEADER + "\n")
-            for freq, t in zip(frequency[:, band_index], tau[:, band_index]):
-                o.write(f" {freq:>10.5f}  {t:>14.4f}\n")
-        o.write("\n")
-
-
-def write_heat_capacity_vs_temperature(filepath, temperature, heat_capacity_total):
-    """Write total heat capacity Cv vs temperature.
-
-    Parameters
-    ----------
-    filepath            : str
-        Output file path.
-    temperature         : ndarray, shape (nT,)
-        Temperature values in K.
-    heat_capacity_total : ndarray, shape (nT,)
-        Heat capacity per unit cell, sum_qj(w_q * C_qj) / sum_q(w_q) (eV/K).
-    """
-    with open(filepath, 'w') as o:
-        o.write("# Heat capacity vs Temperature\n")
-        o.write(CV_HEADER + "\n")
-        for temp, cv in zip(temperature, heat_capacity_total):
-            o.write(f"  {temp:>7.1f}   {cv:>12.4e}\n")
-        o.write("\n")
-
-
-def write_gruneisen_vs_frequency(filepath, frequency, gruneisen):
-    """Write Grüneisen parameter vs frequency.
-
-    Temperature-independent quantity computed separately via phono3py --gruneisen.
-
-    Parameters
-    ----------
-    filepath  : str
-        Output file path.
-    frequency : ndarray, shape (nQpt, nBand)
-        Phonon frequencies in THz.
-    gruneisen : ndarray, shape (nQpt, nBand)
-        Mode Grüneisen parameters (dimensionless).
-    """
-    with open(filepath, 'w') as o:
-        o.write("# Gruneisen parameter vs Frequency\n")
-        for band_index in range(frequency.shape[1]):
-            o.write(f"\n# Band-Index: {band_index + 1}\n")
-            o.write(GRUN_HEADER + "\n")
-            for freq, gr in zip(frequency[:, band_index], gruneisen[:, band_index]):
-                o.write(f" {freq:>10.5f}   {gr:>14.8f}\n")
-        o.write("\n")
-
-
-def write_tau_CRTA_vs_temperature(filepath, temperature, tau_CRTA):
-    """Write constant relaxation time approximation (CRTA) lifetime tensor vs temperature.
-
-    tau_CRTA = kappa_RTA / sum_qj(C_qj * v_qj ⊗ v_qj) is the effective
-    single lifetime that reproduces the RTA kappa when used in the CRTA formula.
-
-    Parameters
-    ----------
-    filepath    : str
-        Output file path.
-    temperature : ndarray, shape (nT,)
-        Temperature values in K.
-    tau_CRTA    : ndarray, shape (nT, 6)
-        CRTA lifetime tensor components (xx yy zz yz xz xy) in ps.
-    """
-    with open(filepath, 'w') as o:
-        o.write("# Lifetime(ps) vs Temperature\n")
-        o.write(TAU_TENSOR_HEADER + "\n")
-        for temp, t in zip(temperature, tau_CRTA):
-            o.write(f"  {temp:>7.1f}  {t[0]:>14.4f}{t[1]:>14.4f}{t[2]:>14.4f}{t[3]:>14.4f}{t[4]:>14.4f}{t[5]:>14.4f}\n")
-        o.write("\n")
-
-
-def write_tau_avg_vs_temperature(filepath, temperature, tau_avg):
-    """Write average phonon lifetime vs temperature.
-
-    tau_avg = sum_qj(w_q * tau_qj) / (sum_q(w_q) * nBand), averaged over all modes.
-
-    Parameters
-    ----------
-    filepath    : str
-        Output file path.
-    temperature : ndarray, shape (nT,)
-        Temperature values in K.
-    tau_avg     : ndarray, shape (nT,)
-        Average phonon lifetime in ps.
-    """
-    with open(filepath, 'w') as o:
-        o.write("# Lifetime vs Temperature\n")
-        o.write(TAU_TEMP_HEADER + "\n")
-        for temp, t in zip(temperature, tau_avg):
-            o.write(f"  {temp:>7.1f}  {t:>14.4f}\n")
-        o.write("\n")
-
-
-def write_ave_pp_vs_frequency(filepath, frequency, ave_pp):
-    """Write averaged phonon-phonon interaction strength P3 vs frequency.
-
-    Requires phono3py --full-pp flag. P3 is related to the three-phonon
-    coupling matrix elements averaged over scattering processes.
-
-    Parameters
-    ----------
-    filepath  : str
-        Output file path.
-    frequency : ndarray, shape (nQpt, nBand)
-        Phonon frequencies in THz.
-    ave_pp    : ndarray, shape (nQpt, nBand)
-        Averaged phonon-phonon interaction strength in eV².
-    """
-    with open(filepath, 'w') as o:
-        o.write("# Averaged phonon-phonon interaction\n")
-        for band_index in range(frequency.shape[1]):
-            o.write(f"\n# Band-Index: {band_index + 1}\n")
-            o.write(PP_HEADER + "\n")
-            for freq, p in zip(frequency[:, band_index], ave_pp[:, band_index]):
-                o.write(f" {freq:>10.5f}      {p:>14.4e}\n")
-        o.write("\n")
-
-
-def write_variant_per_temperature(temp_dir, kappa_input_file, tag_freq, tag_mfp, tag_cum_freq,
-                                  tag_deriv_freq, tag_cum_mfp, tag_deriv_mfp, frequency,
-                                  mean_freepath, mode_kappa, cum_freq, deriv_freq, freq_grid, cum_mfp,
-                                  deriv_mfp, mfp_grid, sorted_frequency, sorted_mean_freepath, temp_index):
-    """Write all six per-temperature output files for one kappa variant.
-
-    Produces: modal kappa vs frequency, modal kappa vs MFP,
-    cumulative kappa vs frequency, spectral derivative vs frequency,
-    cumulative kappa vs MFP, spectral derivative vs MFP.
-
-    Parameters
-    ----------
-    temp_dir              : str
-        Subdirectory for this temperature (e.g. 'T300.0K').
-    kappa_input_file      : str
-        Original kappa HDF5 filename used to build output filenames via outpath().
-    tag_freq              : str
-        outpath tag for modal kappa vs frequency file.
-    tag_mfp               : str
-        outpath tag for modal kappa vs MFP file.
-    tag_cum_freq          : str
-        outpath tag for cumulative kappa vs frequency file.
-    tag_deriv_freq        : str
-        outpath tag for spectral derivative vs frequency file.
-    tag_cum_mfp           : str
-        outpath tag for cumulative kappa vs MFP file.
-    tag_deriv_mfp         : str
-        outpath tag for spectral derivative vs MFP file.
-    frequency             : ndarray, shape (nQpt, nBand)
-        Phonon frequencies in THz.
-    mean_freepath         : ndarray, shape (nT, nQpt, nBand)
-        Phonon mean free path in Angstrom.
-    mode_kappa            : ndarray, shape (nT, nQpt, nBand, 6)
-        Weight-normalized modal kappa tensor.
-    cum_freq              : ndarray, shape (nT, nQpt*nBand, 6)
-        Cumulative kappa sorted by frequency.
-    deriv_freq            : ndarray, shape (nT, SPECTRAL_BINS, 6)
-        Spectral kappa density vs frequency (W/m-K/THz).
-    freq_grid             : ndarray, shape (SPECTRAL_BINS,)
-        Bin centres of deriv_freq (THz).
-    cum_mfp               : ndarray, shape (nT, nQpt*nBand, 6)
-        Cumulative kappa sorted by mean free path.
-    deriv_mfp             : ndarray, shape (nT, SPECTRAL_BINS, 6)
-        Spectral kappa density vs mean free path (W/m-K/Å).
-    mfp_grid              : ndarray, shape (nT, SPECTRAL_BINS)
-        Bin centres of deriv_mfp (Å).
-    sorted_frequency      : ndarray, shape (nQpt*nBand,)
-        All frequencies flattened and sorted ascending (THz).
-    sorted_mean_freepath  : ndarray, shape (nT, nQpt*nBand)
-        Mean free paths flattened and sorted ascending per temperature (Å).
-    temp_index            : int
-        Index into the temperature axis to extract.
-    """
-
-    write_mode_vs_frequency(
-        os.path.join(temp_dir, outpath(kappa_input_file, tag_freq)),
-        frequency, mode_kappa, temp_index)
-
-    write_mode_vs_mfp(
-        os.path.join(temp_dir, outpath(kappa_input_file, tag_mfp)),
-        mean_freepath, mode_kappa, temp_index)
-
-    write_nomode_vs_frequency(
-        os.path.join(temp_dir, outpath(kappa_input_file, tag_cum_freq)),
-        sorted_frequency, cum_freq, temp_index)
-
-    write_nomode_vs_frequency(
-        os.path.join(temp_dir, outpath(kappa_input_file, tag_deriv_freq)),
-        freq_grid, deriv_freq, temp_index,
-        "# Spectral thermal conductivity d(kappa)/d(frequency) (W/m-K/THz) vs Frequency", sci=True)
-
-    write_nomode_vs_mfp(
-        os.path.join(temp_dir, outpath(kappa_input_file, tag_cum_mfp)),
-        sorted_mean_freepath, cum_mfp, temp_index)
-
-    write_nomode_vs_mfp(
-        os.path.join(temp_dir, outpath(kappa_input_file, tag_deriv_mfp)),
-        mfp_grid, deriv_mfp, temp_index,
-        "# Spectral thermal conductivity d(kappa)/d(MFP) (W/m-K/A) vs Mean free path", sci=True)
-
-
-def read_POSCAR(filepath):
-    """Read a VASP POSCAR file and return its contents as a dictionary.
-
-    Supports both VASP4 (no element line) and VASP5 (with element line) formats,
-    scalar and negative (volume-based) scaling factors, a 3-component scaling
-    vector, Selective Dynamics, and both Direct and Cartesian coordinate modes.
-
-    Parameters
-    ----------
-    filepath : str
-        Path to the POSCAR file to read.
-
-    Returns
-    -------
-    dict with keys:
-        lattice_matrix      : np.ndarray, shape (3, 3)  — lattice vectors in Å
-        elements            : list[str]                 — element symbols
-        atom_counts         : list[int]                 — number of atoms per element
-        total_atoms         : int                       — total number of atoms
-        positions_cartesian : np.ndarray, shape (N, 3)  — Cartesian coordinates in Å
-        positions_direct    : np.ndarray, shape (N, 3)  — fractional coordinates
-        species             : list[str]                 — element symbol per atom
-        selective_dynamics  : bool                      — whether Selective Dynamics is present
-        flags               : np.ndarray or None        — T/F flags per atom, or None
-    """
-
-    if not os.path.exists(filepath):
-        print(f"ERROR!\nFile: {filepath} does not exist.")
-        exit(1)
-
-    with open(filepath, 'r') as poscar:
-        lines = poscar.readlines()
-
-    # Parse the scaling factor (line 2):
-    # - 1 value  : uniform scalar; negative means target volume in Å**3
-    # - 3 values : per-axis scale applied row-wise to the lattice matrix
-    if len(lines[1].split()) == 1:
-        raw_scale = float(lines[1])
-        raw_lattice_matrix = np.array([[float(x) for x in line.split()]
-                                       for line in lines[2:5]])
-        if raw_scale < 0:
-            volume = np.abs(np.linalg.det(raw_lattice_matrix))
-            scale = np.cbrt(np.abs(raw_scale) / volume)
-        elif raw_scale == 0:
-            print("ERROR! The scaling factor must be not zero.")
-            exit(1)
-        else:
-            scale = raw_scale
-        lattice_matrix = raw_lattice_matrix * scale
-    elif len(lines[1].split()) == 3:
-        scale = np.array(list(map(float, lines[1].split())))
-        lattice_matrix = np.array([[float(x) * scale[i] for i, x in enumerate(line.split())]
-                                   for line in lines[2:5]])
-    else:
-        print("ERROR! The scaling factor must be 1 or 3 components.")
-        exit(1)
-
-    # Detect VASP4 vs VASP5 format by checking whether line 6 starts with a number.
-    # VASP4 has no element-symbol line: species are read from POTCAR, else prompted.
-    is_number = lines[5].split()[0].isdecimal()
-    if is_number:
-        # VASP4 format: no element line -> try POTCAR, else prompt user
-        atom_counts = [int(x) for x in lines[5].split()]
-        potcar_path = os.path.join(os.path.dirname(os.path.abspath(filepath)), "POTCAR")
-        elements = read_POTCAR(potcar_path)
-        if elements is None or len(elements) != len(atom_counts):
-            elements = [None] * len(atom_counts)
-            while None in elements:
-                missing = [i for i, e in enumerate(elements) if e is None]
-                names = input(f"Enter the name of species No. {missing[0] + 1:>3}: ").strip().split()
-                for name, idx in zip(names, missing):
-                    if name in _ELEMENT_SYMBOLS:
-                        elements[idx] = name
-                    else:
-                        print("ERROR! The name of species must be a valid element symbol.")
-        selective_dynamics = lines[6].lower().startswith('s')
-        position_start = 8 if selective_dynamics else 7
-    else:
-        # VASP5 format: element symbols present.
-        # Strip potential PAW/GGA suffixes such as '_pv' or '/GGA'.
-        names = lines[5].split()
-        elements = [name.split('/')[0].split('_')[0] for name in names]
-        atom_counts = [int(x) for x in lines[6].split()]
-        selective_dynamics = lines[7].lower().startswith('s')
-        position_start = 9 if selective_dynamics else 8
-
-    # Read atomic positions
-    total_atoms = sum(atom_counts)
-    position_stop = position_start + total_atoms
-
-    positions = np.array([[float(x) for x in lines[i].split()[:3]]
-                          for i in range(position_start, position_stop)])
-
-    # Build a per-atom species list (e.g. ['Mo', 'Mo', 'S', 'S', 'S'])
-    species = [x for i, x in enumerate(elements)
-               for _ in range(atom_counts[i])]
-
-    # Read Selective Dynamics T/F flags if present
-    flags = None
-    if selective_dynamics:
-        flags = np.array([[x for x in lines[i].split()[3:6]]
-                          for i in range(position_start, position_stop)])
-
-    # Convert coordinates to both Direct and Cartesian representations
-    is_direct = lines[position_start - 1].strip().lower().startswith('d')
-    if is_direct:
-        positions_direct = positions % 1.0
-        positions_cartesian = direct_to_cartesian(lattice_matrix, positions_direct)
-    else:
-        positions_cartesian = positions * scale
-        positions_direct = cartesian_to_direct(lattice_matrix, positions_cartesian)
-
-    return {"lattice_matrix":     lattice_matrix,
-            "elements":           elements,
-            "atom_counts":        atom_counts,
-            "total_atoms":        total_atoms,
-            "positions_cartesian": positions_cartesian,
-            "positions_direct":   positions_direct,
-            "species":            species,
-            "selective_dynamics": selective_dynamics,
-            "flags":              flags if selective_dynamics else None}
-
-
-def direct_to_cartesian(lattice_matrix, positions_direct):
-    """Convert fractional (Direct) coordinates to Cartesian coordinates.
-
-    Uses the relation:  r_cart = r_direct @ lattice_matrix
-
-    Parameters
-    ----------
-    lattice_matrix    : np.ndarray, shape (3, 3) — row vectors of the lattice in Å
-    positions_direct  : np.ndarray, shape (N, 3) — fractional coordinates
-
-    Returns
-    -------
-    positions_cartesian : np.ndarray, shape (N, 3) — Cartesian coordinates in Å
-    """
-
-    positions = positions_direct % 1.0
-    positions_cartesian = positions @ lattice_matrix
-
-    return positions_cartesian
-
-
-def cartesian_to_direct(lattice_matrix, positions_cartesian):
-    """Convert Cartesian coordinates to fractional (Direct) coordinates.
-
-    Uses the relation:  r_direct = r_cart @ lattice_matrix⁻¹
-
-    Parameters
-    ----------
-    lattice_matrix      : np.ndarray, shape (3, 3) — row vectors of the lattice in Å
-    positions_cartesian : np.ndarray, shape (N, 3) — Cartesian coordinates in Å
-
-    Returns
-    -------
-    positions_direct : np.ndarray, shape (N, 3) — fractional coordinates in [0, 1)
-    """
-
-    positions_direct = (positions_cartesian @ np.linalg.inv(lattice_matrix)) % 1.0
-
-    return positions_direct
-
-
-def read_POTCAR(filepath):
-    """Read element symbols from a POTCAR file's TITEL lines.
-
-    Parameters
-    ----------
-    filepath : str
-        Path to the POTCAR file.
-
-    Returns
-    -------
-    elements : list[str] or None
-        Element symbols in POTCAR order (PAW suffixes stripped), or None
-        if the POTCAR file does not exist.
-    """
-    if not os.path.exists(filepath):
-        elements = None
-        return elements
-
-    with open(filepath, 'r') as f:
-        names = [line.split()[3] for line in f if line.strip().startswith('TITEL')]
-    elements = [name.split('/')[0].split('_')[0] for name in names]
-    return elements
-
-
 VDW_RADIUS = {
     'H':  1.20, 'He': 1.43, 'Li': 2.12, 'Be': 1.98, 'B':  1.91, 'C':  1.77,
     'N':  1.66, 'O':  1.50, 'F':  1.46, 'Ne': 1.58, 'Na': 2.50, 'Mg': 2.51,
@@ -962,18 +62,130 @@ VDW_RADIUS = {
 }
 
 
-def get_direction(prompt):
-    """Prompt the user to select a lattice direction (a, b, or c).
+# Column headers and row formats
+TENSOR_HEADER = "#  T(K)        xx          yy          zz          yz          xz          xy"
+FREQUENCY_HEADER = "#  Frequency(THz) xx            yy             zz           yz            xz            xy"
+MFP_HEADER = "#        MFP(A)       xx            yy            zz            yz            xz            xy"
+TENSOR = "  %10.3f" * 6
+KAPPA_KEYS = ("kappa", "mode_kappa", "kappa_RTA", "mode_kappa_RTA",                  # --br and --lbte
+              "kappa_intra", "kappa_inter", "kappa_intra_RTA", "kappa_intra_exact")   # --tt njc23/ibdb19
+SPECTRAL_BINS = 200  # bins of the derivative_* files (uniform in frequency, log-spaced in MFP)
 
-    Parameters
-    ----------
-    prompt : str — label describing the direction role (e.g. 'vacuum')
 
-    Returns
-    -------
-    idx : int — 0-based axis index (0=a, 1=b, 2=c)
+def read_POSCAR(filepath):
+    """Read a VASP4/5/6 POSCAR into a dictionary.
+
+    Handles 1 or 3 scaling factors (negative = target volume), Selective Dynamics,
+    and Direct or Cartesian input. Lattice vectors are rows, in Å.
     """
+    if not os.path.exists(filepath):
+        print(f"ERROR!\nFile: {filepath} does not exist.")
+        exit(1)
 
+    with open(filepath, 'r') as f:
+        lines = f.readlines()
+
+    try:
+        # Scaling factor: 1 value, or 3 values for the x, y, z components
+        scale = np.array(lines[1].split(), dtype=float)
+        if len(scale) not in (1, 3) or not scale.all():
+            print("ERROR! The scaling factor must be 1 or 3 non-zero numbers.")
+            exit(1)
+        lattice_matrix = np.array([line.split()[:3] for line in lines[2:5]], dtype=float)
+        if len(scale) == 1 and scale[0] < 0:
+            scale = np.cbrt(-scale / np.abs(np.linalg.det(lattice_matrix)))
+        lattice_matrix = lattice_matrix * scale
+
+        if lines[5].split()[0].isdecimal():
+            # VASP4 has no element line: use POTCAR, or ask
+            atom_counts = [int(x) for x in lines[5].split()]
+            start = 6
+            elements = read_POTCAR(os.path.join(os.path.dirname(os.path.abspath(filepath)), "POTCAR"))
+            if elements is None or len(elements) != len(atom_counts):
+                elements = [None] * len(atom_counts)
+                while None in elements:
+                    missing = [i for i, e in enumerate(elements) if e is None]
+                    names = input(f"Enter the name of species No. {missing[0] + 1:>3}: ").split()
+                    for name, idx in zip(names, missing):
+                        if name in _ELEMENT_SYMBOLS:
+                            elements[idx] = name
+                        else:
+                            print("ERROR! The name of species must be a valid element symbol.")
+        else:
+            # Strip POTCAR suffixes such as '_pv' or '/hash'
+            elements = [name.split('/')[0].split('_')[0] for name in lines[5].split()]
+            atom_counts = [int(x) for x in lines[6].split()]
+            start = 7
+        if len(elements) != len(atom_counts):
+            raise ValueError
+        total_atoms = sum(atom_counts)
+
+        # As in VASP, only the first letter counts: S = Selective dynamics, C or K = Cartesian
+        selective_dynamics = lines[start].strip().lower().startswith('s')
+        start += selective_dynamics
+        is_direct = not lines[start].strip().lower().startswith(('c', 'k'))
+        rows = [lines[start + 1 + i].split() for i in range(total_atoms)]
+        positions = np.array([row[:3] for row in rows], dtype=float).reshape(total_atoms, 3)
+        flags = np.array([row[3:6] for row in rows]).reshape(total_atoms, 3) if selective_dynamics else None
+    except (IndexError, ValueError):
+        print(f"ERROR!\nFile: {filepath} is incomplete or not in POSCAR format.")
+        exit(1)
+
+    if is_direct:
+        positions_direct = positions % 1.0
+        # A tiny negative value (-1e-17) wraps to exactly 1.0; the second % brings it back to 0
+        positions_cartesian = (positions_direct % 1.0) @ lattice_matrix
+    else:
+        positions_cartesian = positions * scale
+        positions_direct = (positions_cartesian @ np.linalg.inv(lattice_matrix)) % 1.0
+
+    return {"lattice_matrix":      lattice_matrix,
+            "elements":            elements,
+            "atom_counts":         atom_counts,
+            "total_atoms":         total_atoms,
+            "is_direct":           is_direct,
+            "positions_cartesian": positions_cartesian,
+            "positions_direct":    positions_direct,
+            "species":             [e for e, n in zip(elements, atom_counts) for _ in range(n)],
+            "selective_dynamics":  selective_dynamics,
+            "flags":               flags}
+
+
+def read_POTCAR(filepath):
+    """Return the element symbols from the TITEL lines, or None if there is no POTCAR."""
+    if not os.path.exists(filepath):
+        return None
+
+    with open(filepath, 'r') as f:
+        names = [line.split()[3] for line in f if line.strip().startswith('TITEL')]
+    return [name.split('/')[0].split('_')[0] for name in names]
+
+
+def unwrap(positions_direct):
+    """Return the atoms in one piece, not cut by the cell boundary (fractional).
+
+    Along each axis the largest gap between atoms is taken as the empty space.
+    The first atom keeps its coordinates.
+    """
+    frac = positions_direct % 1.0
+    order = np.sort(frac, axis=0)
+    gaps = np.diff(order, axis=0, append=order[:1] + 1.0)
+    bottom = order[(np.argmax(gaps, axis=0) + 1) % len(order), range(3)]
+    unwrapped = (frac - bottom) % 1.0
+
+    return positions_direct[0] + (unwrapped - unwrapped[0])
+
+
+def vdw_radii(species):
+    """Return the Alvarez vdW radius of each atom in Å (2.00 with a REMIND if not tabulated)."""
+    for element in dict.fromkeys(species):
+        if element not in VDW_RADIUS:
+            print(f"REMIND! No Alvarez vdW radius for {element}. Using 2.00 Angstrom.")
+    return np.array([VDW_RADIUS.get(element, 2.00) for element in species])
+
+
+def get_direction(prompt):
+    """Ask for a lattice direction; return its index (0 = a, 1 = b, 2 = c)."""
     print(f"""
 Input the direction index of {prompt} direction (1 to 3):
 1) a direction
@@ -989,599 +201,414 @@ Input the direction index of {prompt} direction (1 to 3):
             print("ERROR! Must enter a number. Try again.")
 
 
-def compute_2d_thickness(poscar, vac_idx):
-    """Compute the effective 2D layer thickness using Alvarez vdW radii.
+def check_vacuum(poscar, vac_idx):
+    """Compare the chosen vacuum direction with the largest empty gap between the atoms.
 
-    Heights are measured along the unit normal of the plane spanned by the two
-    periodic lattice vectors, so a tilted vacuum vector is handled. The largest
-    gap between atoms along vac_idx is taken as the vacuum, so a layer split
-    across the periodic boundary is measured correctly.
-
-    Thickness formula:
-        t_eff = z_range + r_vdW_top + r_vdW_bottom
-
-    Renormalization factor:
-        factor_2d = L_proj / t_eff
-        where L_proj = |L_vac · n̂| and n̂ is the unit normal to the periodic plane.
-
-    Parameters
-    ----------
-    poscar  : dict — dictionary returned by read_POSCAR()
-    vac_idx : int  — axis index of the vacuum direction (0=a, 1=b, 2=c)
-
-    Returns
-    -------
-    factor_2d : float             — L_proj / t_eff
-    t_eff     : float             — effective layer thickness in Å
-    c_proj    : float             — L_proj, projection of the vacuum lattice vector onto the normal in Å
-    z_range   : float             — atomic span along the normal in Å
-    projected : ndarray (nAtom,)  — atomic heights along the normal in Å, from the bottom atom
+    Returns None to ask again, or a note for the output ("" if the choice agrees). The
+    gaps are measured along the normal of the other two lattice vectors.
     """
-    lattice_matrix   = poscar["lattice_matrix"]
-    species          = poscar["species"]
-    positions_direct = poscar["positions_direct"]
+    order = np.sort(poscar["positions_direct"] % 1.0, axis=0)
+    heights = 1 / np.linalg.norm(np.linalg.inv(poscar["lattice_matrix"]), axis=0)
+    gaps = np.diff(order, axis=0, append=order[:1] + 1.0).max(axis=0) * heights
+    table = ", ".join(f"{axis} = {gap:.2f} Å" for axis, gap in zip("abc", gaps))
+    if gaps.max() < 5:
+        print(f"WARNING! The largest empty gap between the atoms is only {gaps.max():.2f} Å. Is this a bulk material?")
+    elif np.sum(gaps >= 5) > 1:
+        print(f"WARNING! More than one direction has a large empty gap ({table}). Is this a 1D or 0D material?")
+    if gaps[vac_idx] > gaps.max() - 0.01:
+        return ""
 
-    # Unit normal to the periodic plane
-    in_plane    = [i for i in range(3) if i != vac_idx]
-    area_vector = np.cross(lattice_matrix[in_plane[0]], lattice_matrix[in_plane[1]])
-    vector_n    = area_vector / np.linalg.norm(area_vector)
+    chosen, detected = "abc"[vac_idx], "abc"[np.argmax(gaps)]
+    print(f"WARNING! You chose {chosen}, but the largest empty gap is along {detected} ({table}).")
+    while True:
+        answer = input(f"Continue with {chosen}? (Y/N): ").strip().lower()
+        if answer.startswith('y'):
+            return f"WARNING! {chosen} was chosen as the vacuum, but the largest empty gap is along {detected} ({table})"
+        if answer.startswith('n'):
+            return None
+        print("ERROR! Input must be Y or N!")
 
-    # Projection of the vacuum lattice vector onto the normal (height of the periodic cell)
-    c_proj = np.abs(lattice_matrix[vac_idx] @ vector_n)
 
-    # Heights along the normal: only the vacuum vector has a normal component.
-    # Start from the atom above the largest gap (the vacuum) to unwrap the layer.
-    frac   = positions_direct[:, vac_idx] % 1.0
-    order  = np.sort(frac)
-    gaps   = np.diff(np.append(order, order[0] + 1.0))
-    bottom = order[(np.argmax(gaps) + 1) % len(order)]
-    projected = ((frac - bottom) % 1.0) * c_proj
+def compute_2d_thickness(poscar, vac_idx):
+    """Return the effective thickness, the atomic span, the cell height (Å) and the edge atoms.
 
-    # Identify outermost atoms
-    idx_top = np.argmax(projected)
-    idx_bot = np.argmin(projected)
-    z_range = projected[idx_top] - projected[idx_bot]
+    The thickness is the distance between the outermost vdW sphere surfaces, along the
+    normal of the layer: max(height + radius) - min(height - radius).
+    """
+    normal = np.cross(*np.delete(poscar["lattice_matrix"], vac_idx, axis=0))
+    c_proj = abs(poscar["lattice_matrix"][vac_idx] @ normal) / np.linalg.norm(normal)
+    heights = unwrap(poscar["positions_direct"])[:, vac_idx] * c_proj
+    radii = vdw_radii(poscar["species"])
+    top, bottom = np.argmax(heights + radii), np.argmin(heights - radii)
+    t_eff = (heights[top] + radii[top]) - (heights[bottom] - radii[bottom])
+    edges = f"{poscar['species'][top]} {top + 1} and {poscar['species'][bottom]} {bottom + 1}"
+    return t_eff, np.ptp(heights), c_proj, edges
 
-    # vdW radii; fall back to 2.00 Å if element not in table
-    for element in dict.fromkeys((species[idx_top], species[idx_bot])):
-        if element not in VDW_RADIUS:
-            print(f"REMIND! No Alvarez vdW radius for {element}. Using 2.00 Angstrom.")
-    r_top = VDW_RADIUS.get(species[idx_top], 2.00)
-    r_bot = VDW_RADIUS.get(species[idx_bot], 2.00)
 
-    t_eff     = z_range + r_top + r_bot
-    factor_2d = c_proj / t_eff
+def ask_thickness(t_eff, z_range, c_proj):
+    """Ask for the automatic or a manual thickness; return it (Å) and its source."""
+    print("\nLayer thickness:")
+    print(f"  [1] Auto — vdW effective thickness ({t_eff:.4f} Å)")
+    print("  [2] Manual — enter thickness in Å")
+    while (choice := input("Select (1 or 2): ").strip()) not in ('1', '2'):
+        print("  ERROR! Please enter 1 or 2.")
+    if choice == '1':
+        return t_eff, "auto (vdW)"
 
-    return factor_2d, t_eff, c_proj, z_range, projected
+    while True:
+        try:
+            thickness = float(input("Enter thickness in Angstrom: "))
+        except ValueError:
+            print("ERROR! Enter a numeric value.")
+            continue
+        if thickness > 0 and z_range <= thickness <= c_proj:
+            return thickness, "manual"
+        print(f"ERROR! Thickness must be positive, at least the atomic span ({z_range:.4f} Å) "
+              f"and at most the cell height ({c_proj:.4f} Å).")
 
 
 def ask_dimensionality():
-    """Interactively ask the user for the material dimensionality.
+    """Ask for 3D or 2D; return the factor for kappa (cell height / thickness) and its description.
 
-    For 2D materials, reads POSCAR, asks for the vacuum direction, and asks
-    whether to use the vdW effective thickness or a manual thickness t.
-    The renormalization factor is kappa_2D = kappa_phono3py * L_proj / t.
-
-    Returns
-    -------
-    renorm_factor : float
-        Renormalization factor to multiply all kappa values by.
-        1.0 for 3D; L_proj / t for 2D.
-    renorm_info   : str or None
-        Human-readable description of the renormalization written to summary file.
-        None for 3D.
-    direction     : str or None
-        Vacuum direction ('a', 'b' or 'c'). None for 3D.
+    3D gives 1.0 and None.
     """
     print("\nMaterial dimensionality:")
     print("  [1] 3D — no renormalization")
     print("  [2] 2D — renormalize kappa by layer thickness")
-
-    while True:
-        choice = input("Select (1 or 2): ").strip()
-        if choice in ('1', '2'):
-            break
+    while (choice := input("Select (1 or 2): ").strip()) not in ('1', '2'):
         print("  ERROR! Please enter 1 or 2.")
-
     if choice == '1':
-        return 1.0, None, None
+        return 1.0, None
 
-    # 2D: locate POSCAR
-    poscar_path = 'POSCAR'
-    if not os.path.exists(poscar_path):
-        poscar_path = input("POSCAR not found in current directory. Enter path to POSCAR: ").strip()
-        if not os.path.exists(poscar_path):
-            print(f"WARNING! POSCAR file '{poscar_path}' does not exist. Using 3D (no renormalization).")
-            return 1.0, None, None
+    filepath = "POSCAR"
+    if not os.path.exists(filepath):
+        filepath = input("POSCAR not found in current directory. Enter path to POSCAR: ").strip()
+        while not os.path.isfile(filepath):
+            print(f"ERROR! POSCAR file '{filepath}' does not exist.")
+            filepath = input("Enter path to POSCAR: ").strip()
+    poscar = read_POSCAR(filepath)
+    while (note := check_vacuum(poscar, vac_idx := get_direction("vacuum"))) is None:
+        pass
 
-    poscar    = read_POSCAR(poscar_path)
-    vac_idx   = get_direction("vacuum")
     direction = "abc"[vac_idx]
-    _, t_eff, c_proj, z_range, _ = compute_2d_thickness(poscar, vac_idx)
-
+    t_eff, z_range, c_proj, edges = compute_2d_thickness(poscar, vac_idx)
     print(f"\nCell height along normal : {c_proj:.4f} Å")
     print(f"Atomic span (z_range)    : {z_range:.4f} Å")
-    print(f"Effective thickness      : {t_eff:.4f} Å  (z_range + r_vdW_top + r_vdW_bottom)")
-
-    while True:
-        choice = input("Use effective thickness? (Y/N): ").strip().lower()
-        if choice.startswith('y'):
-            thickness, source = t_eff, "vdW"
-            break
-        if choice.startswith('n'):
-            while True:
-                try:
-                    thickness = float(input("Enter thickness in Angstrom: "))
-                except ValueError:
-                    print("ERROR! Enter a numeric value.")
-                    continue
-                if thickness > 0 and z_range <= thickness <= c_proj:
-                    break
-                print(f"ERROR! Thickness must be positive, at least the atomic span ({z_range:.4f} Å) "
-                      f"and at most the cell height ({c_proj:.4f} Å).")
-            source = "manual"
-            break
-        print("ERROR! Input must be Y or N!")
-
-    factor_2d = c_proj / thickness
+    print(f"Effective thickness      : {t_eff:.4f} Å  (between the outermost vdW spheres: {edges})")
+    thickness, source = ask_thickness(t_eff, z_range, c_proj)
+    factor = c_proj / thickness
 
     print("\n  2D renormalization summary:")
     print(f"    Vacuum direction            : {direction}")
     print(f"    Cell height along normal    : {c_proj:.4f} Å")
     print(f"    z range (atom-atom)         : {z_range:.4f} Å")
-    print(f"    Thickness                   : {thickness:.4f} Å  ({source})")
-    print(f"    Renormalization factor      : {factor_2d:.6f}")
-    print(f"    kappa_2D = kappa_phono3py × {factor_2d:.6f}")
-
-    renorm_info = (f"2D renormalization: vacuum = {direction}, L_proj = {c_proj:.4f} A, "
-                   f"t = {thickness:.4f} A ({source}, z_range = {z_range:.4f} A), "
-                   f"factor = {factor_2d:.6f}")
-
-    return factor_2d, renorm_info, direction
+    print(f"    Thickness                   : {thickness:.4f} Å  [{source}]")
+    print(f"    Renormalization factor      : {factor:.6f}")
+    print(f"    kappa_2D = kappa_phono3py × {factor:.6f}")
+    if note:
+        print(f"    {note}")
+    return factor, (f"2D renormalization: vacuum = {direction}, L_proj = {c_proj:.4f} A, t = {thickness:.4f} A "
+                    f"[{source}, z_range = {z_range:.4f} A], factor = {factor:.6f}" + (f"; {note}" if note else ""))
 
 
-def ask_gruneisen_run(mesh):
-    """Interactively ask whether to calculate Grüneisen parameters with phono3py.
+def read_kappa(filepath):
+    """Return the datasets of a phono3py kappa file; missing ones are None."""
+    if not os.path.exists(filepath):
+        print(f"ERROR!\nFile: {filepath} does not exist.")
+        exit(1)
+    if not h5.is_hdf5(filepath):
+        print(f"ERROR!\nFile: {filepath} is not an HDF5 file.")
+        exit(1)
 
-    Parameters
-    ----------
-    mesh : ndarray, shape (3,)
-        q-point mesh of the kappa file, used for the phono3py --mesh option.
+    with h5.File(filepath, 'r') as f:
+        data = {key: f[key][()] if key in f else None for key in (
+            "frequency", "gamma", "group_velocity", "gv_by_gv", "heat_capacity", "mesh", "temperature", "weight",
+            "kappa_unit_conversion", "gamma_isotope", "boundary_mfp", "gamma_N", "gamma_U", "ave_pp", *KAPPA_KEYS)}
+    for key in KAPPA_KEYS:
+        if data[key] is not None:
+            data[key][np.abs(data[key]) < 1e-12] = 0.0
+    return data
 
-    Returns
-    -------
-    bool
-        True to run 'phono3py --mesh <mesh> --gruneisen', False to skip.
-    """
-    mesh_str = " ".join(map(str, mesh))
+
+def read_gruneisen(filepath, shape):
+    """Return the mode Gruneisen parameters, or None if they do not fit the kappa file."""
+    if not os.path.exists(filepath):
+        print(f"\nWARNING! Gruneisen file '{filepath}' does not exist.")
+        return None
+    if not h5.is_hdf5(filepath):
+        print(f"\nWARNING! Gruneisen file '{filepath}' is not an HDF5 file.")
+        return None
+    with h5.File(filepath, 'r') as f:
+        if "gruneisen" not in f:
+            print(f"\nWARNING! 'gruneisen' does not exist in '{filepath}'.")
+            return None
+        gruneisen = f["gruneisen"][()]
+    if gruneisen.shape != shape:
+        print(f"\nWARNING! Gruneisen data shape {gruneisen.shape} in '{filepath}' does not match "
+              f"frequency shape {shape} (different mesh?).")
+        return None
+    return gruneisen
+
+
+def run_gruneisen(mesh, shape):
+    """Ask to calculate the Gruneisen parameters with phono3py; return them, or None."""
+    mesh = [str(x) for x in mesh]
+    command = f"phono3py --mesh {' '.join(mesh)} --gruneisen"
     print("\nGruneisen parameter:")
-    print(f"  [y] Calculate with 'phono3py --mesh {mesh_str} --gruneisen'")
+    print(f"  [y] Calculate with '{command}'")
     print("  [n] Skip (no GruneisenVsFrequency output)")
-
-    while True:
-        choice = input("Select (y or n): ").strip().lower()
-        if choice in ('y', 'yes', 'n', 'no'):
-            break
+    while (choice := input("Select (y or n): ").strip().lower()) not in ('y', 'yes', 'n', 'no'):
         print("  ERROR! Please enter y or n.")
+    if choice.startswith('n'):
+        print("Gruneisen calculation is skipped. GruneisenVsFrequency output is skipped.")
+        return None
 
-    return choice in ('y', 'yes')
+    gruneisen = None
+    if subprocess.run(command, shell=True).returncode == 0 and os.path.exists("gruneisen.hdf5"):
+        filepath = f"gruneisen-m{''.join(mesh)}.hdf5"
+        os.rename("gruneisen.hdf5", filepath)
+        gruneisen = read_gruneisen(filepath, shape)
+    else:
+        print("WARNING! Gruneisen calculation by phono3py failed.")
+    if gruneisen is None:
+        print("         GruneisenVsFrequency output is skipped.")
+    return gruneisen
 
 
-def write_renorm_info(filepath, renorm_info, direction):
-    """Write the 2D renormalization summary.
+def outpath(kappa_file, tag, folder=""):
+    """Return the output name, e.g. kappa-m111111.hdf5 with KappaVsT gives KappaVsT-m111111.dat.
 
-    Parameters
-    ----------
-    filepath    : str
-        Output file path.
-    renorm_info : str
-        Description of the renormalization from ask_dimensionality().
-    direction   : str
-        Vacuum direction ('a', 'b' or 'c').
+    Files go to the current directory (or its folder), even if the input is somewhere else.
+    """
+    stem = os.path.splitext(os.path.basename(kappa_file))[0]
+    # Without 'kappa' in the input name, every output would get the same name
+    name = stem.replace('kappa', tag, 1) if 'kappa' in stem else f"{tag}-{stem}"
+    return os.path.join(folder, name + ".dat")
+
+
+def write_table(filepath, title, header, row, x, y, by_band=False):
+    """Write x and the columns of y, with one printf format for the whole row.
+
+    by_band: y is (n, nBand, ...) with one block per band, and x is (n,) or (n, nBand).
     """
     with open(filepath, 'w') as o:
-        o.write("# 2D thermal conductivity renormalization\n")
-        o.write(f"# Vacuum direction: {direction}\n")
-        o.write(f"# {renorm_info}\n")
-        o.write("# All kappa values in this run have been multiplied by (L_proj / t).\n")
-        o.write("# Formula: k_2D = k_phono3py * L_proj / t\n")
-        o.write("#   L_proj   = projection of the vacuum lattice vector onto the layer normal (Angstrom)\n")
-        o.write("#   t        = layer thickness (Angstrom): vdW = z_range + r_vdW_top + r_vdW_bottom, or manual\n")
-        o.write("#   r_vdW    = Alvarez (2013) van der Waals radii\n")
+        o.write(title + "\n")
+        if not by_band:
+            o.write(header + "\n")
+            np.savetxt(o, np.column_stack([x, y]), fmt=row)
+            o.write("\n")
+            return
+        for band in range(y.shape[1]):
+            o.write(f"\n# Band-Index: {band + 1}\n{header}\n")
+            np.savetxt(o, np.column_stack([x if x.ndim == 1 else x[:, band], y[:, band]]), fmt=row)
+            if x.ndim == 1 or band == y.shape[1] - 1:
+                o.write("\n")
 
 
-def main():
-    """Read HDF5 inputs, compute derived quantities, and write all output files."""
-    if '-h' in argv or '--help' in argv or len(argv) < 2 or len(argv) > 3:
-        usage()
+def spectral_density(x, kappa, is_log):
+    """Return the bin centres and d(kappa)/dx; modes with x = 0 are left out of log bins."""
+    if is_log:
+        kappa, x = kappa[x > 0], x[x > 0]
+        if len(x) == 0:
+            return np.zeros(SPECTRAL_BINS), np.zeros((SPECTRAL_BINS, 6))
+        edges = np.geomspace(x.min(), x.max() * (1 + 1e-12), SPECTRAL_BINS + 1)
+        centres = np.sqrt(edges[1:] * edges[:-1])
+    else:
+        edges = np.linspace(min(x.min(), 0), x.max(), SPECTRAL_BINS + 1)
+        centres = (edges[1:] + edges[:-1]) / 2
+    bins = np.clip(np.searchsorted(edges, x, side='right') - 1, 0, SPECTRAL_BINS - 1)
+    density = np.zeros((SPECTRAL_BINS, 6))
+    np.add.at(density, bins, kappa)
+    return centres, density / np.diff(edges)[:, np.newaxis]
 
-    kappa_input_file = argv[1]
 
-    if not os.path.exists(kappa_input_file):
-        print(f"ERROR!\nFile: {kappa_input_file} does not exist.")
-        exit(1)
+def write_modes(kappa_file, name, folder, frequency, mean_freepath, kappa):
+    """Write the modal, cumulative and spectral kappa of one temperature against frequency and MFP."""
+    modes = kappa.reshape(-1, 6)
+    for tag, x, title, header, first, density in (
+            ("Frequency", frequency, "Frequency", FREQUENCY_HEADER, " %10.5f", "frequency) (W/m-K/THz"),
+            ("Mfp", mean_freepath, "Mean free path", MFP_HEADER, " %14.4f", "MFP) (W/m-K/A")):
+        write_table(outpath(kappa_file, f"{name}Vs{tag}", folder), f"# Thermal conductivity(W/m-K) vs {title}",
+                    header, first + TENSOR, x, kappa, by_band=True)
+        order = np.argsort(x, axis=None)
+        write_table(outpath(kappa_file, f"cumulative_{name}Vs{tag}", folder), f"# Thermal conductivity(W/m-K) vs {title}",
+                    header, first + TENSOR, x.ravel()[order], np.cumsum(modes[order], axis=0))
+        write_table(outpath(kappa_file, f"derivative_{name}Vs{tag}", folder),
+                    f"# Spectral thermal conductivity d(kappa)/d({density}) vs {title}",
+                    header, first + "  %12.4e" * 6, *spectral_density(x.ravel(), modes, is_log=tag == "Mfp"))
 
-    if not h5.is_hdf5(kappa_input_file):
-        print(f"ERROR!\nFile: {kappa_input_file} is not an HDF5 file.")
-        exit(1)
 
-    # ── Read kappa HDF5 ───────────────────────────────────────────────────────
-    with h5.File(kappa_input_file, 'r') as f:
-        frequency             = read_kappa(f, "frequency")
-        gamma                 = read_kappa(f, "gamma")
-        group_velocity        = read_kappa(f, "group_velocity")  # THz * Å = Å/ps
-        gv_by_gv              = read_kappa(f, "gv_by_gv")
-        heat_capacity         = read_kappa(f, "heat_capacity")
-        mesh                  = read_kappa(f, "mesh")
-        # qpoint                = read_kappa(f, "qpoint")
-        temperature           = read_kappa(f, "temperature")
-        weight                = read_kappa(f, "weight")
-        kappa_unit_conversion = read_kappa(f, "kappa_unit_conversion")
+def lifetime(gamma):
+    """Return the lifetime (ps) from gamma (THz): 1 / (2 * 2 pi * gamma), or 0 where gamma is 0."""
+    with np.errstate(divide='ignore'):
+        return np.where(gamma > 0, 1 / (4 * np.pi * gamma), 0.0)
 
-        # --br and --lbte
-        kappa          = read_kappa(f, "kappa",          threshold=1e-12, abs_value=True)
-        mode_kappa     = read_kappa(f, "mode_kappa",     threshold=1e-12, abs_value=True)
-        kappa_RTA      = read_kappa(f, "kappa_RTA",      threshold=1e-12, abs_value=True)
-        mode_kappa_RTA = read_kappa(f, "mode_kappa_RTA", threshold=1e-12, abs_value=True)
-        # --tt njc23/ibdb19
-        kappa_intra       = read_kappa(f, "kappa_intra",       threshold=1e-12, abs_value=True)
-        kappa_inter       = read_kappa(f, "kappa_inter",       threshold=1e-12, abs_value=True)
-        kappa_intra_RTA   = read_kappa(f, "kappa_intra_RTA",   threshold=1e-12, abs_value=True)
-        kappa_intra_exact = read_kappa(f, "kappa_intra_exact", threshold=1e-12, abs_value=True)
-        # --isotope
-        gamma_isotope  = read_kappa(f, "gamma_isotope")
-        # --nu
-        gamma_N        = read_kappa(f, "gamma_N")
-        gamma_U        = read_kappa(f, "gamma_U")
-        # --full-pp
-        ave_pp         = read_kappa(f, "ave_pp")
 
-    # ── Check which datasets are available ───────────────────────────────────
-    # Datasets depend on the run mode (e.g. --lbte files may have no mode_kappa
-    # or gv_by_gv, --tt files no mode-resolved kappa). Outputs that need
-    # missing data are skipped.
-    if kappa is None:
+def write_scattering(kappa_file, name, folder, frequency, gamma):
+    """Write gamma and the lifetime of every mode against frequency."""
+    write_table(outpath(kappa_file, f"Gamma{name}VsFrequency", folder), "# Scattering rate vs Frequency",
+                "#  Frequency(THz) Gamma(ps-1)", " %10.5f   %14.4e", frequency, gamma, by_band=True)
+    write_table(outpath(kappa_file, f"Tau{name}VsFrequency", folder), "# Lifetime vs Frequency",
+                "#  Frequency(THz)    Tau(ps)", " %10.5f  %14.4f", frequency, lifetime(gamma), by_band=True)
+
+
+def check_datasets(data):
+    """Stop without kappa, warn about outputs that are skipped, and return True for a reducible file.
+
+    --lbte --reducible-colmat writes frequency on all grid points but gamma on the irreducible
+    ones, so its modes cannot be paired and only the kappa tensors are written.
+    """
+    if data["kappa"] is None:
         print("ERROR! 'kappa' does not exist in the kappa file.")
         exit(1)
-
-    # --lbte --reducible-colmat writes frequency and mode_kappa_RTA on all grid
-    # points, but gamma, group_velocity, heat_capacity and weight on irreducible
-    # q-points only. The arrays cannot be paired mode by mode, so only the
-    # kappa tensors are written for such files.
-    is_reducible = frequency.shape[0] != weight.shape[0]
-
-    if group_velocity is None and not is_reducible:
+    n_frequency, n_weight = len(data["frequency"]), len(data["weight"])
+    if n_frequency != n_weight:
+        print("WARNING! 'frequency' and 'weight' have different numbers of q-points "
+              f"({n_frequency} vs {n_weight}),")
+        print("         as in kappa files from --lbte --reducible-colmat.")
+        print("         Only kappa tensors vs temperature "
+              "(KappaVsT, Kappa_RTAVsT, Kappa_intra*VsT, Kappa_interVsT) are written.")
+        return True
+    if data["group_velocity"] is None:
         print("ERROR! 'group_velocity' does not exist in the kappa file.")
         exit(1)
 
-    # Outputs that need mode_kappa / mode_kappa_RTA are written only when the
-    # dataset exists. Tensor-vs-T files (KappaVsT, Kappa_RTAVsT) need only
-    # kappa / kappa_RTA and are always written when those exist.
-    has_mode_kappa = mode_kappa is not None
-    has_mode_kappa_RTA = mode_kappa_RTA is not None
+    for key, name in (("mode_kappa", "Kappa"), ("mode_kappa_RTA", "Kappa_RTA")):
+        if data[key] is None and (key == "mode_kappa" or data["kappa_RTA"] is not None):
+            contribution = ", ContributeKappaVsT" if key == "mode_kappa" else ""
+            print(f"WARNING! '{key}' does not exist in the kappa file.")
+            print(f"         Skipped: {name}_bandVsT{contribution} and in each T*K folder")
+            print(f"         {name}Vs{{Frequency,Mfp}}, {{cumulative,derivative}}_{name}Vs{{Frequency,Mfp}}.")
+    for key in ("gv_by_gv", "kappa_unit_conversion"):
+        if data[key] is None:
+            print(f"WARNING! '{key}' does not exist in the kappa file.")
+            print("         Skipped: Tau_CRTAVsT")
+            break
+    return False
 
+
+def main():
+    """Read the kappa file, ask for the 2D renormalization, and write all data files."""
+    if '-h' in argv or '--help' in argv or len(argv) < 2 or len(argv) > 3:
+        usage()
+
+    kappa_file = argv[1]
+    data = read_kappa(kappa_file)
+    is_reducible = check_datasets(data)
+    temperature, weight, frequency = data["temperature"], data["weight"], data["frequency"]
+
+    factor, renorm_info = ask_dimensionality()
+    if renorm_info is not None:
+        # All components are scaled, as in the phono3py output; only the in-plane ones have a meaning
+        for key in KAPPA_KEYS:
+            if data[key] is not None:
+                data[key] = data[key] * factor
+        with open(outpath(kappa_file, "Renorm2D_info"), 'w') as o:
+            o.write("# 2D thermal conductivity renormalization\n"
+                    f"# {renorm_info}\n"
+                    "# All kappa values in this run have been multiplied by (L_proj / t).\n"
+                    "# Formula: k_2D = k_phono3py * L_proj / t\n"
+                    "#   L_proj   = projection of the vacuum lattice vector onto the layer normal (Angstrom)\n"
+                    "#   t        = layer thickness (Angstrom): between the outermost vdW sphere surfaces, or manual\n"
+                    "#   r_vdW    = Alvarez (2013) van der Waals radii\n")
+
+    # Kappa tensors, written as they are in the kappa file
+    for key in KAPPA_KEYS:
+        if data[key] is not None and not key.startswith("mode"):
+            write_table(outpath(kappa_file, key.capitalize().replace("rta", "RTA") + "VsT"),
+                        "# Thermal conductivity(W/m-K) vs Temperature", TENSOR_HEADER, "%7.1f " + TENSOR,
+                        temperature, data[key])
     if is_reducible:
-        print("WARNING! 'frequency' and 'weight' have different numbers of q-points "
-              f"({frequency.shape[0]} vs {weight.shape[0]}),")
-        print("         as in kappa files from --lbte --reducible-colmat.")
-        print("         Only kappa tensors vs temperature (KappaVsT, Kappa_RTAVsT, Kappa_intra*VsT, Kappa_interVsT) are written.")
-    else:
-        if not has_mode_kappa:
-            print("WARNING! 'mode_kappa' does not exist in the kappa file.")
-            print("         Skipped: Kappa_bandVsT, ContributeKappaVsT and in each T*K folder")
-            print("         KappaVs{Frequency,Mfp}, {cumulative,derivative}_KappaVs{Frequency,Mfp}.")
-
-        if kappa_RTA is not None and not has_mode_kappa_RTA:
-            print("WARNING! 'mode_kappa_RTA' does not exist in the kappa file.")
-            print("         Skipped: Kappa_RTA_bandVsT and in each T*K folder")
-            print("         Kappa_RTAVs{Frequency,Mfp}, {cumulative,derivative}_Kappa_RTAVs{Frequency,Mfp}.")
-
-        for key, value in (('gv_by_gv', gv_by_gv), ('kappa_unit_conversion', kappa_unit_conversion)):
-            if value is None:
-                print(f"WARNING! '{key}' does not exist in the kappa file.")
-                print("         Skipped: Tau_CRTAVsT")
-                break
-
-    # ── Dimensionality: optional 2D renormalization ───────────────────────────
-    renorm_factor, renorm_info, vacuum_direction = ask_dimensionality()
-
-    if renorm_factor != 1.0:
-        # Renormalize all kappa arrays: k_2D = k_phono3py * (L_proj / t)
-        # Only in-plane components are physically meaningful for 2D, but we
-        # scale all components uniformly for consistency with phono3py output
-        # convention.
-        def _renorm(arr):
-            return arr * renorm_factor if arr is not None else None
-
-        kappa              = _renorm(kappa)
-        mode_kappa         = _renorm(mode_kappa)
-        kappa_RTA          = _renorm(kappa_RTA)
-        mode_kappa_RTA     = _renorm(mode_kappa_RTA)
-        kappa_intra        = _renorm(kappa_intra)
-        kappa_inter        = _renorm(kappa_inter)
-        kappa_intra_RTA    = _renorm(kappa_intra_RTA)
-        kappa_intra_exact  = _renorm(kappa_intra_exact)
-
-    # --tt kappa components, written as stored in the kappa file
-    kappa_tt = (('Kappa_intraVsT',       kappa_intra),
-                ('Kappa_interVsT',       kappa_inter),
-                ('Kappa_intra_RTAVsT',   kappa_intra_RTA),
-                ('Kappa_intra_exactVsT', kappa_intra_exact))
-
-    # ── Reducible collision matrix: kappa tensors only ────────────────────────
-    if is_reducible:
-        if renorm_info is not None:
-            write_renorm_info(outpath(kappa_input_file, 'Renorm2D_info'), renorm_info, vacuum_direction)
-        write_tensor_vs_temperature(
-            outpath(kappa_input_file, 'KappaVsT'),
-            kappa, temperature)
-        if kappa_RTA is not None:
-            write_tensor_vs_temperature(
-                outpath(kappa_input_file, 'Kappa_RTAVsT'),
-                kappa_RTA, temperature)
-        for tag, arr in kappa_tt:
-            if arr is not None:
-                write_tensor_vs_temperature(outpath(kappa_input_file, tag), arr, temperature)
         print("\nConvert HDF5 file to DAT files ... Finished!")
         return
 
-    # ── Grüneisen parameter ───────────────────────────────────────────────────
-    # A Grüneisen file given as the 2nd argument is used if it is on the same
-    # q-point mesh as the kappa file. Otherwise (no file, missing file or another
-    # mesh) the user is asked whether to run phono3py --gruneisen.
-    gruneisen = None
-    if len(argv) == 3:
-        if not os.path.exists(argv[2]):
-            print(f"\nWARNING! Gruneisen file '{argv[2]}' does not exist.")
-        else:
-            with h5.File(argv[2], 'r') as g:
-                gruneisen = g["gruneisen"][()]
-            if gruneisen.shape != frequency.shape:
-                print(f"\nWARNING! Gruneisen data shape {gruneisen.shape} in '{argv[2]}' does not match "
-                      f"frequency shape {frequency.shape} (different mesh?).")
-                gruneisen = None
-
+    gruneisen = read_gruneisen(argv[2], frequency.shape) if len(argv) == 3 else None
     if gruneisen is None:
-        if ask_gruneisen_run(mesh):
-            result = subprocess.run(
-                "phono3py --mesh " + " ".join(map(str, mesh)) + " --gruneisen",
-                shell=True)
-            gruneisen_output_file = 'gruneisen-m' + ''.join(map(str, mesh)) + '.hdf5'
-            if result.returncode == 0 and os.path.exists('gruneisen.hdf5'):
-                os.rename('gruneisen.hdf5', gruneisen_output_file)
-                with h5.File(gruneisen_output_file, 'r') as g:
-                    gruneisen = g["gruneisen"][()]
-                if gruneisen.shape != frequency.shape:
-                    print(f"WARNING! Gruneisen data shape {gruneisen.shape} in '{gruneisen_output_file}' "
-                          f"does not match frequency shape {frequency.shape}. "
-                          "GruneisenVsFrequency output is skipped.")
-                    gruneisen = None
-            else:
-                print("WARNING! Gruneisen calculation by phono3py failed. "
-                      "GruneisenVsFrequency output is skipped.")
-        else:
-            print("Gruneisen calculation is skipped. GruneisenVsFrequency output is skipped.")
+        gruneisen = run_gruneisen(data["mesh"], frequency.shape)
 
-    # ── Derived quantities ────────────────────────────────────────────────────
-    sorted_frequency = frequency.flatten()[np.argsort(frequency.flatten())]
+    # Mode-resolved kappa, divided by the number of q-points
+    modes = {name: data[key] / weight.sum() for name, key in (("Kappa", "mode_kappa"), ("Kappa_RTA", "mode_kappa_RTA"))
+             if data[key] is not None}
+    for name, kappa in modes.items():
+        # The optical bands are added up
+        bands = kappa.sum(axis=1)
+        bands = np.concatenate([bands[:, :3], bands[:, 3:].sum(axis=1, keepdims=True)], axis=1)
+        write_table(outpath(kappa_file, f"{name}_bandVsT"),
+                    "# Thermal conductivity(W/m-K) vs Temperature\n# Sum all optical branch to one",
+                    TENSOR_HEADER, "%7.1f " + TENSOR, temperature, bands, by_band=True)
 
-    with np.errstate(divide='ignore'):
-        tau = np.where(gamma > 0.0, 1.0 / (2.0 * 2.0 * np.pi * gamma), 0.0)
-
-    # MFP (Å) = |v| (Å/ps) * tau (ps); velocities are then written in km/s
-    mean_freepath = np.linalg.norm(group_velocity, axis=-1) * tau
-    group_velocity = group_velocity * 1e-1  # Å/ps -> km/s
-    group_velocity_amp = np.linalg.norm(group_velocity, axis=-1)
-    sorted_mean_freepath = np.take_along_axis(
-        mean_freepath.reshape(len(temperature), -1),
-        np.argsort(mean_freepath.reshape(len(temperature), -1), axis=1),
-        axis=1)
-
-    # Heat capacity per unit cell: sum_qj(w_q * C_qj) / sum_q(w_q)
-    heat_capacity_total = (heat_capacity * weight[np.newaxis, :, np.newaxis]).sum(axis=(1, 2)) / weight.sum()
-
-    # Base variant (--lbte or --br)
-    if has_mode_kappa:
-        # mode_kappa normally adds up to kappa. In phono3py-wte (--br --tt wte)
-        # files, kappa = kappa_P + kappa_C while mode_kappa holds only the
-        # P term, so the percentages are taken relative to the sum of mode_kappa.
-        kappa_base_ref = kappa
-        kappa_mode_sum = mode_kappa.sum(axis=(1, 2)) / weight.sum()
-        kappa_scale = max(np.abs(kappa).max(), 1e-12)
-        if np.abs(kappa_mode_sum - kappa).max() > 1e-8 * kappa_scale:
-            kappa_base_ref = kappa_mode_sum
+    kappa_total = data["kappa"]
+    if "Kappa" in modes:
+        # In phono3py-wte files kappa = kappa_P + kappa_C, but mode_kappa holds only the P term
+        mode_sum = modes["Kappa"].sum(axis=(1, 2))
+        if np.abs(mode_sum - kappa_total).max() > 1e-8 * max(np.abs(kappa_total).max(), 1e-12):
+            kappa_total = mode_sum
             print("WARNING! mode_kappa does not add up to kappa "
                   "(e.g. phono3py-wte --br file, where kappa = kappa_P + kappa_C).")
-            print("         ContributeKappaVsT and Tau_CRTA use the sum of mode_kappa; "
-                  "KappaVsT still writes kappa.")
+            print("         ContributeKappaVsT and Tau_CRTA use the sum of mode_kappa; KappaVsT still writes kappa.")
+        reference = np.where(np.abs(kappa_total) < 1e-12, np.nan, kappa_total)
+        write_table(outpath(kappa_file, "ContributeKappaVsT"), "# Contributed thermal conductivity(%) vs Temperature",
+                    TENSOR_HEADER, "%7.1f " + TENSOR, temperature,
+                    np.nan_to_num(modes["Kappa"].sum(axis=1) / reference[:, np.newaxis] * 100), by_band=True)
 
-        (mode_kappa_weight, kappa_branch,
-         cumulative_kappa_frequency, derivative_kappa_frequency, freq_grid,
-         cumulative_kappa_mfp, derivative_kappa_mfp, mfp_grid,
-         contribute_kappa_all, _) = compute_kappa_variant(
-            mode_kappa, weight, temperature, frequency, mean_freepath, kappa_base_ref)
-
-    # --lbte: RTA companion
-    if has_mode_kappa_RTA:
-        # kappa_RTA is only the reference for the percentage contribution,
-        # which is not written for the RTA variant.
-        kappa_RTA_ref = (kappa_RTA if kappa_RTA is not None
-                         else mode_kappa_RTA.sum(axis=(1, 2)) / weight.sum())
-        (mode_kappa_RTA_weight, kappa_RTA_branch,
-         cumulative_kappa_RTA_frequency, derivative_kappa_RTA_frequency, freq_grid_RTA,
-         cumulative_kappa_RTA_mfp, derivative_kappa_RTA_mfp, mfp_grid_RTA,
-         _, _) = compute_kappa_variant(
-            mode_kappa_RTA, weight, temperature, frequency, mean_freepath, kappa_RTA_ref)
-
-    # Constant RTA lifetime: tau_CRTA = kappa / sum_qj(C_qj * v_qj ⊗ v_qj)
-    tau_CRTA = None
-    if gv_by_gv is not None and kappa_unit_conversion is not None:
-        kappa_per_tau = (
-            kappa_unit_conversion * (2 * np.pi) *
-            heat_capacity[:, :, :, np.newaxis] *
-            gv_by_gv[np.newaxis, :, :, :]
-        ).sum(axis=1).sum(axis=1) / weight.sum()
-
-        # tau_CRTA needs the particle-like RTA kappa, so pick it in this order:
-        #   kappa_RTA                   (--lbte, with or without --tt)
-        #   sum of mode_kappa           (--br; equals kappa_P_RTA for phono3py-wte)
-        #   kappa_intra                 (--br --tt njc23/ibdb19)
-        #   kappa                       (anything else)
-        if kappa_RTA is not None:
-            kappa_tau_ref = kappa_RTA
-        elif has_mode_kappa:
-            kappa_tau_ref = kappa_base_ref
-        elif kappa_intra is not None:
-            kappa_tau_ref = kappa_intra
-        else:
-            kappa_tau_ref = kappa
-        # kappa_per_tau comes straight from the kappa file, so the 2D factor is
-        # removed from kappa_tau_ref first: tau_CRTA does not depend on thickness.
-        with np.errstate(divide='ignore', invalid='ignore'):
-            tau_CRTA = np.where(kappa_per_tau > 0.0,
-                                (kappa_tau_ref / renorm_factor) / kappa_per_tau, 0.0)
-
-    # Average lifetime over all modes: sum_qj(w_q * tau_qj) / (sum_q(w_q) * nBand)
-    tau_avg = (tau * weight[np.newaxis, :, np.newaxis]).sum(axis=(1, 2)) / (weight.sum() * tau.shape[2])
-
-    # Isotope scattering lifetime (temperature-independent)
-    if gamma_isotope is not None:
-        with np.errstate(divide='ignore'):
-            tau_isotope = np.where(gamma_isotope > 0.0,
-                                   1.0 / (2.0 * 2.0 * np.pi * gamma_isotope), 0.0)
-
-    # Normal and Umklapp process lifetimes
-    if gamma_N is not None and gamma_U is not None:
-        with np.errstate(divide='ignore'):
-            tau_N = np.where(gamma_N > 0.0,
-                             1.0 / (2.0 * 2.0 * np.pi * gamma_N), 0.0)
-            tau_U = np.where(gamma_U > 0.0,
-                             1.0 / (2.0 * 2.0 * np.pi * gamma_U), 0.0)
-
-    # ════════════════════════════════════════════════════════════════════════
-    #  Temperature-independent output files
-    # ════════════════════════════════════════════════════════════════════════
-
-    # Write renormalization summary if 2D
-    if renorm_info is not None:
-        write_renorm_info(outpath(kappa_input_file, 'Renorm2D_info'), renorm_info, vacuum_direction)
-
-    write_tensor_vs_temperature(
-        outpath(kappa_input_file, 'KappaVsT'),
-        kappa, temperature)
-
-    if has_mode_kappa:
-        write_band_tensor_vs_temperature(
-            outpath(kappa_input_file, 'Kappa_bandVsT'),
-            kappa_branch, temperature)
-
-        write_contribution_vs_temperature(
-            outpath(kappa_input_file, 'ContributeKappaVsT'),
-            contribute_kappa_all, temperature)
-
-    write_group_velocity(
-        outpath(kappa_input_file, 'GvVsFrequency'),
-        frequency, group_velocity)
-
-    write_group_velocity_amplitude(
-        outpath(kappa_input_file, 'Gv_amplitudeVsFrequency'),
-        frequency, group_velocity_amp)
-
-    write_heat_capacity_vs_temperature(
-        outpath(kappa_input_file, 'CvVsT'),
-        temperature, heat_capacity_total)
-
+    # MFP (Å) = |v| (Å/ps) * tau (ps), with all the scattering that is in kappa; 1 Å/ps = 0.1 km/s
+    tau = lifetime(data["gamma"])
+    speed = np.linalg.norm(data["group_velocity"], axis=-1)
+    gamma_total, extra = data["gamma"], []
+    if data["gamma_isotope"] is not None:
+        gamma_total = gamma_total + data["gamma_isotope"]
+        extra.append("isotope")
+    # In micrometers; phono3py writes 1e6 when --bmfp is not used
+    if data["boundary_mfp"] is not None and data["boundary_mfp"] < 1e6:
+        gamma_total = gamma_total + speed / (4 * np.pi * data["boundary_mfp"] * 1e4)
+        extra.append("boundary")
+    mean_freepath = speed * lifetime(gamma_total)
+    if extra:
+        print(f"REMIND! The mean free path includes {' and '.join(extra)} scattering, as kappa does.")
+        print("        Gamma, Tau and Tau_Avg are phonon-phonon only.")
+    write_table(outpath(kappa_file, "GvVsFrequency"), "# Group Velocity(km/s) vs Frequency",
+                "#  Frequency(THz)    x               y               z", " %10.5f" + "  %14.4f" * 3,
+                frequency, data["group_velocity"] * 0.1, by_band=True)
+    write_table(outpath(kappa_file, "Gv_amplitudeVsFrequency"), "# Group Velocity amplitude(km/s) vs Frequency",
+                "#  Frequency(THz)    |v|", " %10.5f  %14.4f", frequency, speed * 0.1, by_band=True)
     if gruneisen is not None:
-        write_gruneisen_vs_frequency(
-            outpath(kappa_input_file, 'GruneisenVsFrequency'),
-            frequency, gruneisen)
+        write_table(outpath(kappa_file, "GruneisenVsFrequency"), "# Gruneisen parameter vs Frequency",
+                    "#  Frequency(THz) Gruneisen", " %10.5f   %14.8f", frequency, gruneisen, by_band=True)
+    if data["ave_pp"] is not None:
+        write_table(outpath(kappa_file, "PqjVsFrequency"), "# Averaged phonon-phonon interaction",
+                    "#   Frequency(THz)  PP(eV^2)", " %10.5f      %14.4e", frequency, data["ave_pp"], by_band=True)
+    if data["gamma_isotope"] is not None:
+        write_scattering(kappa_file, "_isotope", "", frequency, data["gamma_isotope"])
 
-    if tau_CRTA is not None:
-        write_tau_CRTA_vs_temperature(
-            outpath(kappa_input_file, 'Tau_CRTAVsT'),
-            temperature, tau_CRTA)
+    # Heat capacity per unit cell, and the lifetime averaged over all modes
+    write_table(outpath(kappa_file, "CvVsT"), "# Heat capacity vs Temperature", "#  T(K)    Cv(eV/K)", "  %7.1f   %12.4e",
+                temperature, np.einsum('tqb,q->t', data["heat_capacity"], weight) / weight.sum())
+    write_table(outpath(kappa_file, "Tau_AvgVsT"), "# Lifetime vs Temperature", "#  T(K)          Tau(ps)",
+                "  %7.1f  %14.4f", temperature, np.einsum('tqb,q->t', tau, weight) / (weight.sum() * tau.shape[2]))
 
-    write_tau_avg_vs_temperature(
-        outpath(kappa_input_file, 'Tau_AvgVsT'),
-        temperature, tau_avg)
+    # Constant lifetime that gives the RTA kappa: kappa / sum(C * v * v). It does not depend on the thickness
+    if data["gv_by_gv"] is not None and data["kappa_unit_conversion"] is not None:
+        if data["kappa_RTA"] is not None:
+            kappa_total = data["kappa_RTA"]
+        elif "Kappa" not in modes and data["kappa_intra"] is not None:
+            kappa_total = data["kappa_intra"]
+        kappa_per_tau = (data["kappa_unit_conversion"] * 2 * np.pi / weight.sum()
+                         * np.einsum('tqb,qbi->ti', data["heat_capacity"], data["gv_by_gv"]))
+        with np.errstate(divide='ignore', invalid='ignore'):
+            tau_CRTA = np.where(kappa_per_tau > 0, kappa_total / factor / kappa_per_tau, 0.0)
+        write_table(outpath(kappa_file, "Tau_CRTAVsT"), "# Lifetime(ps) vs Temperature",
+                    "#  T(K)           xx            yy            zz            yz            xz            xy",
+                    "  %7.1f  " + "%14.4f" * 6, temperature, tau_CRTA)
 
-    # ── Optional variant: --lbte kappa_RTA ───────────────────────────────────
-    if kappa_RTA is not None:
-        write_tensor_vs_temperature(
-            outpath(kappa_input_file, 'Kappa_RTAVsT'),
-            kappa_RTA, temperature)
-    if has_mode_kappa_RTA:
-        write_band_tensor_vs_temperature(
-            outpath(kappa_input_file, 'Kappa_RTA_bandVsT'),
-            kappa_RTA_branch, temperature)
-
-    # ── Optional variant: --tt kappa_intra / kappa_inter ─────────────────────
-    for tag, arr in kappa_tt:
-        if arr is not None:
-            write_tensor_vs_temperature(outpath(kappa_input_file, tag), arr, temperature)
-
-
-    # ── isotope scattering ───────────────────────────────────────────────────
-    if gamma_isotope is not None:
-        write_scattering_rate_vs_frequency_notemp(
-            outpath(kappa_input_file, 'Gamma_isotopeVsFrequency'),
-            frequency, gamma_isotope)
-        write_lifetime_vs_frequency_notemp(
-            outpath(kappa_input_file, 'Tau_isotopeVsFrequency'),
-            frequency, tau_isotope)
-
-    # ── phonon-phonon interaction strength ───────────────────────────────────
-    if ave_pp is not None:
-        write_ave_pp_vs_frequency(
-            outpath(kappa_input_file, 'PqjVsFrequency'),
-            frequency, ave_pp)
-
-    # ════════════════════════════════════════════════════════════════════════
-    #  Per-temperature output files
-    # ════════════════════════════════════════════════════════════════════════
-
-    for temp_index in range(len(temperature)):
-        temp_dir = f'T{temperature[temp_index]}K'
-        os.makedirs(temp_dir, exist_ok=True)
-
-        # ── base kappa ───────────────────────────────────────────────────────
-        if has_mode_kappa:
-            write_variant_per_temperature(
-                temp_dir, kappa_input_file, 'KappaVsFrequency', 'KappaVsMfp', 'cumulative_KappaVsFrequency',
-                'derivative_KappaVsFrequency', 'cumulative_KappaVsMfp', 'derivative_KappaVsMfp',frequency,
-                mean_freepath, mode_kappa_weight, cumulative_kappa_frequency, derivative_kappa_frequency, freq_grid,
-                cumulative_kappa_mfp, derivative_kappa_mfp, mfp_grid, sorted_frequency, sorted_mean_freepath, temp_index)
-
-        # ── gamma and tau ────────────────────────────────────────────────────
-        write_scattering_rate_vs_frequency(
-            os.path.join(temp_dir, outpath(kappa_input_file, 'GammaVsFrequency')),
-            frequency, gamma, temp_index)
-        write_lifetime_vs_frequency(
-            os.path.join(temp_dir, outpath(kappa_input_file, 'TauVsFrequency')),
-            frequency, tau, temp_index)
-
-        # ── kappa_RTA ────────────────────────────────────────────────────────
-        if has_mode_kappa_RTA:
-            write_variant_per_temperature(
-                temp_dir, kappa_input_file, 'Kappa_RTAVsFrequency', 'Kappa_RTAVsMfp', 'cumulative_Kappa_RTAVsFrequency',
-                'derivative_Kappa_RTAVsFrequency', 'cumulative_Kappa_RTAVsMfp', 'derivative_Kappa_RTAVsMfp',frequency,
-                mean_freepath, mode_kappa_RTA_weight, cumulative_kappa_RTA_frequency, derivative_kappa_RTA_frequency, freq_grid_RTA,
-                cumulative_kappa_RTA_mfp, derivative_kappa_RTA_mfp, mfp_grid_RTA, sorted_frequency, sorted_mean_freepath, temp_index)
-
-        # ── Normal / Umklapp processes ───────────────────────────────────────
-        if gamma_N is not None and gamma_U is not None:
-            write_scattering_rate_vs_frequency(
-                os.path.join(temp_dir, outpath(kappa_input_file, 'Gamma_NVsFrequency')),
-                frequency, gamma_N, temp_index)
-            write_lifetime_vs_frequency(
-                os.path.join(temp_dir, outpath(kappa_input_file, 'Tau_NVsFrequency')),
-                frequency, tau_N, temp_index)
-            write_scattering_rate_vs_frequency(
-                os.path.join(temp_dir, outpath(kappa_input_file, 'Gamma_UVsFrequency')),
-                frequency, gamma_U, temp_index)
-            write_lifetime_vs_frequency(
-                os.path.join(temp_dir, outpath(kappa_input_file, 'Tau_UVsFrequency')),
-                frequency, tau_U, temp_index)
+    for t, value in enumerate(temperature):
+        folder = f"T{value}K"
+        os.makedirs(folder, exist_ok=True)
+        for name, kappa in modes.items():
+            write_modes(kappa_file, name, folder, frequency, mean_freepath[t], kappa[t])
+        write_scattering(kappa_file, "", folder, frequency, data["gamma"][t])
+        if data["gamma_N"] is not None and data["gamma_U"] is not None:
+            write_scattering(kappa_file, "_N", folder, frequency, data["gamma_N"][t])
+            write_scattering(kappa_file, "_U", folder, frequency, data["gamma_U"][t])
 
     print("\nConvert HDF5 file to DAT files ... Finished!")
 
