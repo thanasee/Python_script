@@ -6,7 +6,6 @@ from sys import argv, exit
 from glob import glob
 import h5py
 import numpy as np
-import yaml
 from ase.io import read
 from hiphive import ClusterSpace, ForceConstantPotential, enforce_rotational_sum_rules
 from hiphive.force_constants import ForceConstants
@@ -15,6 +14,7 @@ from hiphive.utilities import extract_parameters
 from phonopy import Phonopy
 from phonopy.structure.atoms import PhonopyAtoms
 from phonopy.harmonic.force_constants import compact_fc_to_full_fc
+from phonopy.interface.symfc import symmetrize_by_projector
 from phonopy.file_IO import (parse_FORCE_CONSTANTS, read_force_constants_hdf5,
                              write_FORCE_CONSTANTS, write_force_constants_to_hdf5)
 
@@ -32,244 +32,8 @@ This script was developed by Thanasee Thanasarnsurapong.
     exit(0)
 
 
-def read_structure(filename):
-    """
-    Read an atomic structure from a file.
-
-    Parameters
-    ----------
-    filename : str
-        Path to the structure file (e.g., POSCAR, SPOSCAR).
-
-    Returns
-    -------
-    ase.Atoms
-        Atomic structure read from the file.
-    """
-    return read(filename)
-
-
-def build_cluster_space(primitive, supercell, cutoff_margin=1e-3):
-    """
-    Build a cluster space for the given primitive and supercell structures.
-
-    Parameters
-    ----------
-    primitive : ase.Atoms
-        Primitive unit cell structure.
-    supercell : ase.Atoms
-        Supercell structure used to estimate the maximum cutoff radius.
-    cutoff_margin : float, optional
-        Margin subtracted from the maximum cutoff, in Angstrom. Must be clearly
-        larger than hiPhive's symprec (1e-5): for even supercell dimensions a
-        neighbor shell lies exactly at the maximum cutoff. Default is 1e-3.
-
-    Returns
-    -------
-    hiphive.ClusterSpace
-        Cluster space constructed with a single 2-body cutoff.
-    """
-    max_cutoff = estimate_maximum_cutoff(supercell) - cutoff_margin
-    cutoffs = [max_cutoff]
-    cluster_space = ClusterSpace(primitive, cutoffs)
-    return cluster_space
-
-
-def get_fc2_shape(fc_file, fc_format="text"):
-    """
-    Read the first two dimensions of an FC2 file without loading it.
-
-    Parameters
-    ----------
-    fc_file : str
-        Path to the force constants file.
-    fc_format : str, optional
-        File format, either 'text' or 'hdf5'. Default is 'text'.
-
-    Returns
-    -------
-    tuple of int
-        (rows, columns): (N, N) for full, (n_prim, N) for compact.
-    """
-    if fc_format == "hdf5":
-        with h5py.File(fc_file, "r") as f:
-            key = "fc2" if "fc2" in f else "force_constants"
-            if key not in f:
-                print(f"ERROR! No force constants found in '{fc_file}'.")
-                exit(1)
-            return tuple(f[key].shape[:2])
-    with open(fc_file) as f:
-        idx = [int(x) for x in f.readline().split()]
-    return (idx[0], idx[0]) if len(idx) == 1 else tuple(idx[:2])
-
-
-def get_phonopy_primitive(primitive, supercell):
-    """
-    Build the phonopy primitive cell that indexes compact force constants.
-
-    The primitive matrix is read from a phonopy/phono3py yaml file in the
-    working directory; if none is found, phonopy's 'auto' is assumed.
-
-    Parameters
-    ----------
-    primitive : ase.Atoms
-        Unit cell structure (POSCAR).
-    supercell : ase.Atoms
-        Supercell structure (SPOSCAR).
-
-    Returns
-    -------
-    phonopy.structure.cells.Primitive
-        Primitive cell with p2s_map referring to SPOSCAR atom indices.
-    """
-    primitive_matrix = None
-    for yaml_file in ("phonopy_params.yaml", "phonopy_disp.yaml",
-                      "phono3py_params.yaml", "phono3py_disp.yaml"):
-        if os.path.isfile(yaml_file):
-            with open(yaml_file) as f:
-                primitive_matrix = yaml.safe_load(f).get("primitive_matrix")
-            if primitive_matrix is not None:
-                break
-    if primitive_matrix is None:
-        primitive_matrix = "auto"
-        print("REMIND! No phonopy/phono3py yaml with 'primitive_matrix' found; phonopy 'auto' primitive is assumed.")
-
-    unitcell = PhonopyAtoms(symbols=primitive.get_chemical_symbols(), cell=primitive.cell[:],
-                            scaled_positions=primitive.get_scaled_positions())
-    supercell_matrix = np.rint(np.linalg.solve(primitive.cell[:].T, supercell.cell[:].T)).astype(int)
-    phonon = Phonopy(unitcell, supercell_matrix=supercell_matrix,
-                     primitive_matrix=primitive_matrix, log_level=0)
-    diff = phonon.supercell.scaled_positions - supercell.get_scaled_positions()
-    if len(phonon.supercell) != len(supercell) or not np.allclose(diff - np.rint(diff), 0, atol=1e-5):
-        print("ERROR! SPOSCAR does not match the supercell built from POSCAR.")
-        exit(1)
-    return phonon.primitive
-
-
-def read_phonopy_fc2(fc_file, fc_format="text", p2s_map=None):
-    """
-    Read phonopy FC2 force constants from a file.
-
-    Parameters
-    ----------
-    fc_file : str
-        Path to the force constants file.
-    fc_format : str, optional
-        File format, either 'text' or 'hdf5'. Default is 'text'.
-    p2s_map : numpy.ndarray, optional
-        Primitive-to-supercell map, checked against compact files.
-
-    Returns
-    -------
-    numpy.ndarray
-        Force constants array, (N, N, 3, 3) or compact (n_prim, N, 3, 3).
-    """
-    try:
-        if fc_format == "hdf5":
-            return read_force_constants_hdf5(fc_file, p2s_map=p2s_map)
-        return parse_FORCE_CONSTANTS(fc_file, p2s_map=p2s_map)
-    except RuntimeError:
-        print(f"ERROR! Compact force constants in '{fc_file}' do not match the phonopy primitive cell.")
-        exit(1)
-
-
-def project_fc2_to_parameters(force_constants, cluster_space):
-    """
-    Project FC2 force constants onto the cluster space parameters.
-
-    Parameters
-    ----------
-    force_constants : hiphive.force_constants.ForceConstants
-        Force constants to project.
-    cluster_space : hiphive.ClusterSpace
-        Cluster space defining the basis for projection.
-
-    Returns
-    -------
-    numpy.ndarray
-        Parameter vector representing the force constants in the cluster space.
-    """
-    return extract_parameters(force_constants, cluster_space)
-
-
-def apply_rotational_sum_rules(cluster_space, parameters, sum_rules=("Huang", "Born-Huang")):
-    """
-    Enforce rotational sum rules on the force constant parameters.
-
-    Parameters
-    ----------
-    cluster_space : hiphive.ClusterSpace
-        Cluster space corresponding to the parameters.
-    parameters : numpy.ndarray
-        Parameter vector to enforce sum rules on.
-    sum_rules : tuple of str, optional
-        Sum rules to enforce. Default is ('Huang', 'Born-Huang').
-
-    Returns
-    -------
-    numpy.ndarray
-        Parameter vector with rotational sum rules enforced.
-    """
-    return enforce_rotational_sum_rules(cluster_space, parameters, list(sum_rules))
-
-
-def parameters_to_force_constants(cluster_space, parameters, supercell):
-    """
-    Reconstruct force constants from cluster space parameters.
-
-    Parameters
-    ----------
-    cluster_space : hiphive.ClusterSpace
-        Cluster space defining the force constant basis.
-    parameters : numpy.ndarray
-        Parameter vector to reconstruct force constants from.
-    supercell : ase.Atoms
-        Supercell structure to evaluate the force constants on.
-
-    Returns
-    -------
-    numpy.ndarray
-        Full force constants array of shape (N, N, 3, 3).
-    """
-    fcp = ForceConstantPotential(cluster_space, parameters)
-    return fcp.get_force_constants(supercell).get_fc_array(order=2)
-
-
-def write_phonopy_fc2(fc2, fc_file, fc_format="text", p2s_map=None):
-    """
-    Write FC2 force constants to a phonopy-compatible file.
-
-    Parameters
-    ----------
-    fc2 : numpy.ndarray
-        Full force constants array of shape (N, N, 3, 3).
-    fc_file : str
-        Path to the output file.
-    fc_format : str, optional
-        File format, either 'text' or 'hdf5'. Default is 'text'.
-    p2s_map : numpy.ndarray, optional
-        Primitive-to-supercell map; if given, the compact layout is written.
-    """
-    if p2s_map is not None:
-        fc2 = fc2[p2s_map]
-    if fc_format == "hdf5":
-        write_force_constants_to_hdf5(fc2, fc_file, p2s_map=p2s_map,
-                                      physical_unit="eV/angstrom^2", compression="gzip")
-    else:
-        write_FORCE_CONSTANTS(fc2, fc_file, p2s_map=p2s_map)
-
-
 def run_command(command):
-    """
-    Run an external command (phonopy-init / phonopy).
-
-    Prints an ERROR! message and exits if the program is not found or fails.
-
-    Parameters
-    ----------
-    command : list of str
-        Command and its arguments.
-    """
+    """Run a phonopy command; stop if it is not installed or fails."""
     try:
         subprocess.run(command, check=True)
     except FileNotFoundError:
@@ -280,90 +44,127 @@ def run_command(command):
         exit(1)
 
 
+def generate_force_constants():
+    """Write FORCE_CONSTANTS with phonopy; phonopy_params.yaml is made first if it is missing."""
+    if not os.path.isfile("phonopy_params.yaml"):
+        for needed in ("phonopy_disp.yaml", "vaspout-sposcar.h5"):
+            if not os.path.isfile(needed):
+                print(f"ERROR! '{needed}' not found; cannot generate 'phonopy_params.yaml'.")
+                exit(1)
+        # Shorter names first, so that 10 comes after 9
+        vaspout_files = sorted(set(glob("vaspout-*.h5")) - {"vaspout-sposcar.h5"}, key=lambda f: (len(f), f))
+        if not vaspout_files:
+            print("ERROR! No displacement 'vaspout-*.h5' files found; cannot generate 'phonopy_params.yaml'.")
+            exit(1)
+        run_command(["phonopy-init", "--fz", "vaspout-sposcar.h5", *vaspout_files, "--sp"])
+    run_command(["phonopy", "phonopy_params.yaml", "--writefc", "--full-fc"])
+    if not os.path.isfile("FORCE_CONSTANTS"):
+        print("ERROR! Phonopy did not write 'FORCE_CONSTANTS'.")
+        exit(1)
+
+
+def read_primitive_matrix():
+    """Read primitive_matrix from the first phonopy/phono3py yaml file that has it, or return 'auto'."""
+    for yaml_file in ("phonopy_params.yaml", "phonopy_disp.yaml", "phono3py_params.yaml", "phono3py_disp.yaml"):
+        if os.path.isfile(yaml_file):
+            with open(yaml_file) as f:
+                for line in f:
+                    if line.startswith("primitive_matrix:"):
+                        return [[float(x) for x in next(f).split("[")[1].split("]")[0].split(",")] for _ in range(3)]
+    print("REMIND! No phonopy/phono3py yaml with 'primitive_matrix' found; phonopy 'auto' primitive is assumed.")
+    return "auto"
+
+
+def to_phonopy(atoms):
+    """Convert ase.Atoms to PhonopyAtoms."""
+    return PhonopyAtoms(symbols=atoms.get_chemical_symbols(), cell=atoms.cell[:],
+                        scaled_positions=atoms.get_scaled_positions())
+
+
+def get_phonopy_primitive(unitcell, supercell):
+    """Return the phonopy primitive cell; its p2s_map gives the SPOSCAR atom of each compact row."""
+    supercell_matrix = np.rint(np.linalg.solve(unitcell.cell[:].T, supercell.cell[:].T)).astype(int)
+    phonon = Phonopy(to_phonopy(unitcell), supercell_matrix=supercell_matrix,
+                     primitive_matrix=read_primitive_matrix(), log_level=0)
+    diff = phonon.supercell.scaled_positions - supercell.get_scaled_positions()
+    if len(phonon.supercell) != len(supercell) or not np.allclose(diff - np.rint(diff), 0, atol=1e-5):
+        print("ERROR! SPOSCAR does not match the supercell built from POSCAR.")
+        exit(1)
+    return phonon.primitive
+
+
 def main():
-    """Parse arguments, read structures and force constants, apply sum rules, and write modified force constants."""
+    """Correct IFC2 with the rotational sum rules; format and layout (full or compact) of the input are kept."""
     if '-h' in argv or '--help' in argv or len(argv) > 2:
         usage()
 
-    primitive_file = "POSCAR"
-    if not os.path.isfile(primitive_file):
-        print(f"ERROR! Primitive structure file '{primitive_file}' not found.")
-        exit(1)
-
-    supercell_file = "SPOSCAR"
-    if not os.path.isfile(supercell_file):
-        print(f"ERROR! Supercell structure file '{supercell_file}' not found.")
-        exit(1)
-
-    if len(argv) > 1:
-        input_fc_file = argv[1]
-        if not os.path.isfile(input_fc_file):
-            print(f"ERROR! Input force constants file '{input_fc_file}' not found.")
+    for name, filename in (("Primitive", "POSCAR"), ("Supercell", "SPOSCAR")):
+        if not os.path.isfile(filename):
+            print(f"ERROR! {name} structure file '{filename}' not found.")
             exit(1)
-    else:
-        input_fc_file = "FORCE_CONSTANTS"
-        if not os.path.isfile(input_fc_file):
-            if not os.path.isfile("phonopy_params.yaml"):
-                if not os.path.isfile("phonopy_disp.yaml"):
-                    print("ERROR! 'phonopy_disp.yaml' not found; cannot generate 'phonopy_params.yaml'.")
-                    exit(1)
-                if not os.path.isfile("vaspout-sposcar.h5"):
-                    print("ERROR! 'vaspout-sposcar.h5' not found; cannot generate 'phonopy_params.yaml'.")
-                    exit(1)
-                vaspout_files = sorted(f for f in glob("vaspout-*.h5") if f != "vaspout-sposcar.h5")
-                if not vaspout_files:
-                    print("ERROR! No displacement 'vaspout-*.h5' files found; cannot generate 'phonopy_params.yaml'.")
-                    exit(1)
-                run_command(["phonopy-init", "--fz", "vaspout-sposcar.h5", *vaspout_files, "--sp"])
-
-            run_command(["phonopy", "phonopy_params.yaml", "--writefc", "--full-fc"])
-            if not os.path.isfile(input_fc_file):
-                print(f"ERROR! Phonopy did not write '{input_fc_file}'.")
-                exit(1)
-    fc_format = "hdf5" if input_fc_file.endswith(".hdf5") else "text"
-
-    # Output replaces the input file; the original is kept as <name>_old<ext>
-    root, ext = os.path.splitext(input_fc_file)
-    old_fc_file = root + "_old" + ext
-    if os.path.exists(old_fc_file):
-        print(f"ERROR! '{old_fc_file}' already exists; rename or remove it first.")
+    fc_file = argv[1] if len(argv) > 1 else "FORCE_CONSTANTS"
+    if len(argv) > 1 and not os.path.isfile(fc_file):
+        print(f"ERROR! Input force constants file '{fc_file}' not found.")
         exit(1)
-
-    cutoff_margin = 1e-3
-    sum_rules = ("Huang", "Born-Huang")
-    # ---------------------
-
-    primitive = read_structure(primitive_file)
-    supercell = read_structure(supercell_file)
-
-    n_rows, n_cols = get_fc2_shape(input_fc_file, fc_format)
-    if n_cols != len(supercell):
-        print(f"ERROR! '{input_fc_file}' has {n_cols} supercell atoms but SPOSCAR has {len(supercell)}.")
+    # The output replaces the input file; the original is kept as <name>_old<ext>
+    old_file = "_old".join(os.path.splitext(fc_file))
+    if os.path.exists(old_file):
+        print(f"ERROR! '{old_file}' already exists; rename or remove it first.")
         exit(1)
-    # Output keeps the input layout (full or compact)
+    if not os.path.isfile(fc_file):
+        generate_force_constants()
+
+    unitcell, supercell = read("POSCAR"), read("SPOSCAR")
+    is_hdf5 = h5py.is_hdf5(fc_file)
+    read_fc2 = read_force_constants_hdf5 if is_hdf5 else parse_FORCE_CONSTANTS
+    try:
+        fc2 = np.asarray_chkfinite(read_fc2(fc_file))
+    except (OSError, RuntimeError, ValueError, IndexError):
+        print(f"ERROR! No force constants found in '{fc_file}', or the file is broken.")
+        exit(1)
+    if fc2.shape[1] != len(supercell):
+        print(f"ERROR! '{fc_file}' has {fc2.shape[1]} supercell atoms but SPOSCAR has {len(supercell)}.")
+        exit(1)
     p2s_map = None
-    if n_rows != n_cols:
-        phonopy_primitive = get_phonopy_primitive(primitive, supercell)
-        p2s_map = phonopy_primitive.p2s_map
-    fc2 = read_phonopy_fc2(input_fc_file, fc_format, p2s_map)
+    if len(fc2) != len(supercell):
+        try:
+            primitive = get_phonopy_primitive(unitcell, supercell)
+            p2s_map = primitive.p2s_map
+            read_fc2(fc_file, p2s_map=p2s_map)
+            fc2 = compact_fc_to_full_fc(primitive, fc2.reshape(len(p2s_map), len(supercell), 3, 3))
+        except (RuntimeError, ValueError):
+            print(f"ERROR! Compact force constants in '{fc_file}' do not match the phonopy primitive cell.")
+            exit(1)
+
+    # IFC2 in the atom order of SPOSCAR follow its symmetry (deviation below 1 %)
+    deviation = np.linalg.norm(fc2 - symmetrize_by_projector(to_phonopy(supercell), fc2, 2)) / np.linalg.norm(fc2)
+
+    try:
+        # The margin must be larger than symprec of hiPhive (1e-5): a shell can lie exactly at the maximum cutoff
+        cluster_space = ClusterSpace(unitcell, [estimate_maximum_cutoff(supercell) - 1e-3])
+        parameters = extract_parameters(ForceConstants.from_arrays(supercell, fc2), cluster_space)
+    except Exception as err:
+        print(f"ERROR! hiPhive cannot use this POSCAR and SPOSCAR: {err}")
+        exit(1)
+    correction = enforce_rotational_sum_rules(cluster_space, parameters, ["Huang", "Born-Huang"]) - parameters
+    # Only the correction is added, so pairs beyond the cutoff are kept
+    fc2 = fc2 + ForceConstantPotential(cluster_space, correction).get_force_constants(supercell).get_fc_array(order=2)
+
+    # Write to a temporary file first, so the original is never lost
+    tmp_file = fc_file + ".tmp"
     if p2s_map is not None:
-        fc2 = compact_fc_to_full_fc(phonopy_primitive, fc2)
-
-    cluster_space = build_cluster_space(primitive, supercell, cutoff_margin)
-    force_constants = ForceConstants.from_arrays(supercell, fc2)
-    parameters = project_fc2_to_parameters(force_constants, cluster_space)
-    parameters_rot = apply_rotational_sum_rules(cluster_space, parameters, sum_rules)
-    # Add only the rotational correction, so pairs beyond the cutoff are kept
-    fc2_rot = fc2 + (parameters_to_force_constants(cluster_space, parameters_rot, supercell)
-                     - parameters_to_force_constants(cluster_space, parameters, supercell))
-
-    # Write to a temporary file first, so the original is never lost on failure
-    tmp_fc_file = input_fc_file + ".tmp"
-    write_phonopy_fc2(fc2_rot, tmp_fc_file, fc_format, p2s_map)
-    os.rename(input_fc_file, old_fc_file)
-    os.rename(tmp_fc_file, input_fc_file)
-    print(f"REMIND! Original force constants renamed to '{old_fc_file}'; "
-          f"corrected force constants written to '{input_fc_file}'.")
+        fc2 = fc2[p2s_map]
+    if is_hdf5:
+        write_force_constants_to_hdf5(fc2, tmp_file, p2s_map=p2s_map, physical_unit="eV/angstrom^2", compression="gzip")
+    else:
+        write_FORCE_CONSTANTS(fc2, tmp_file, p2s_map=p2s_map)
+    os.rename(fc_file, old_file)
+    os.rename(tmp_file, fc_file)
+    print(f"REMIND! Original force constants renamed to '{old_file}'; "
+          f"corrected force constants written to '{fc_file}'.")
+    if deviation > 0.05:
+        print(f"WARNING! '{old_file}' does not follow the symmetry of SPOSCAR (deviation {100 * deviation:.1f} %), so the "
+              "result may be wrong.\nThe atom order must be the same; use the SPOSCAR written by phonopy/phono3py.")
 
 
 if __name__ == "__main__":
