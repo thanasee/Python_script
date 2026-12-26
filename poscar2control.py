@@ -37,280 +37,6 @@ _ELEMENT_SYMBOLS = [
 ]
 
 
-def read_POSCAR(filepath):
-    """Read a VASP POSCAR file and return its contents as a dictionary.
-
-    Supports both VASP4 (no element line) and VASP5 (with element line) formats,
-    scalar and negative (volume-based) scaling factors, a 3-component scaling
-    vector, Selective Dynamics, and both Direct and Cartesian coordinate modes.
-
-    Parameters
-    ----------
-    filepath : str
-        Path to the POSCAR file to read.
-
-    Returns
-    -------
-    dict with keys:
-        lattice_matrix      : np.ndarray, shape (3, 3)  — lattice vectors in Å
-        elements            : list[str]                 — element symbols
-        atom_counts         : list[int]                 — number of atoms per element
-        total_atoms         : int                       — total number of atoms
-        is_direct           : bool                      — whether Direct coordinates are used
-        positions_cartesian : np.ndarray, shape (N, 3)  — Cartesian coordinates in Å
-        positions_direct    : np.ndarray, shape (N, 3)  — fractional coordinates
-        species             : list[str]                 — element symbol per atom
-        selective_dynamics  : bool                      — whether Selective Dynamics is present
-        flags               : np.ndarray or None        — T/F flags per atom, or None
-    """
-    if not os.path.exists(filepath):
-        print(f"ERROR!\nFile: {filepath} does not exist.")
-        exit(1)
-
-    with open(filepath, 'r') as poscar:
-        lines = poscar.readlines()
-
-    # Parse the scaling factor (line 2):
-    # - 1 value  : uniform scalar; negative means target volume in Å**3
-    # - 3 values : per-axis scale applied row-wise to the lattice matrix
-    if len(lines[1].split()) == 1:
-        raw_scale = float(lines[1])
-        raw_lattice_matrix = np.array([[float(x) for x in line.split()]
-                                       for line in lines[2:5]])
-        if raw_scale < 0:
-            volume = np.abs(np.linalg.det(raw_lattice_matrix))
-            scale = np.cbrt(np.abs(raw_scale) / volume)
-        elif raw_scale == 0:
-            print("ERROR! The scaling factor must be not zero.")
-            exit(1)
-        else:
-            scale = raw_scale
-        lattice_matrix = raw_lattice_matrix * scale
-    elif len(lines[1].split()) == 3:
-        scale = np.array(list(map(float, lines[1].split())))
-        lattice_matrix = np.array([[float(x) * scale[i] for i, x in enumerate(line.split())]
-                                   for line in lines[2:5]])
-    else:
-        print("ERROR! The scaling factor must be 1 or 3 components.")
-        exit(1)
-
-    # Detect VASP4 vs VASP5 format by checking whether line 6 starts with a number.
-    # VASP4 has no element-symbol line, so the user is prompted for species names.
-    is_number = lines[5].split()[0].isdecimal()
-    if is_number:
-        # VASP4 format: no element line -> try POTCAR, else prompt user
-        atom_counts = [int(x) for x in lines[5].split()]
-        potcar_path = os.path.join(os.path.dirname(os.path.abspath(filepath)), "POTCAR")
-        elements = read_POTCAR(potcar_path)
-        if elements is None or len(elements) != len(atom_counts):
-            elements = [None] * len(atom_counts)
-            while None in elements:
-                missing = [i for i, e in enumerate(elements) if e is None]
-                names = input(f"Enter the name of species No. {missing[0] + 1:>3}: ").strip().split()
-                for name, idx in zip(names, missing):
-                    if name in _ELEMENT_SYMBOLS:
-                        elements[idx] = name
-                    else:
-                        print("ERROR! The name of species must be a valid element symbol.")
-        selective_dynamics = lines[6].lower().startswith('s')
-        position_start = 8 if selective_dynamics else 7
-    else:
-        # VASP5 format: element symbols present.
-        # Strip potential PAW/GGA suffixes such as '_pv' or '/GGA'.
-        names = lines[5].split()
-        elements = [name.split('/')[0].split('_')[0] for name in names]
-        atom_counts = [int(x) for x in lines[6].split()]
-        selective_dynamics = lines[7].lower().startswith('s')
-        position_start = 9 if selective_dynamics else 8
-
-    # Read atomic positions
-    total_atoms = sum(atom_counts)
-    position_stop = position_start + total_atoms
-    positions = np.array([[float(x) for x in lines[i].split()[:3]]
-                          for i in range(position_start, position_stop)])
-
-    # Build a per-atom species list (e.g. ['Mo', 'Mo', 'S', 'S', 'S'])
-    species = [x for i, x in enumerate(elements)
-               for _ in range(atom_counts[i])]
-
-    # Read Selective Dynamics T/F flags if present
-    flags = None
-    if selective_dynamics:
-        flags = np.array([[x for x in lines[i].split()[3:6]]
-                          for i in range(position_start, position_stop)])
-
-    # Convert coordinates to both Direct and Cartesian representations
-    is_direct = lines[position_start - 1].strip().lower().startswith('d')
-    if is_direct:
-        positions_direct = positions % 1.0
-        positions_cartesian = direct_to_cartesian(lattice_matrix, positions_direct)
-    else:
-        positions_cartesian = positions * scale
-        positions_direct = cartesian_to_direct(lattice_matrix, positions_cartesian)
-
-    return {"lattice_matrix":      lattice_matrix,
-            "elements":            elements,
-            "atom_counts":         atom_counts,
-            "total_atoms":         total_atoms,
-            "is_direct":           is_direct,
-            "positions_cartesian": positions_cartesian,
-            "positions_direct":    positions_direct,
-            "species":             species,
-            "selective_dynamics":  selective_dynamics,
-            "flags":               flags if selective_dynamics else None}
-
-
-def read_POTCAR(filepath):
-    """Read element symbols from a POTCAR file's TITEL lines.
-
-    Parameters
-    ----------
-    filepath : str
-        Path to the POTCAR file.
-
-    Returns
-    -------
-    elements : list[str] or None
-        Element symbols in POTCAR order (PAW suffixes stripped), or None
-        if the POTCAR file does not exist.
-    """
-    if not os.path.exists(filepath):
-        elements = None
-        return elements
-
-    with open(filepath, 'r') as f:
-        names = [line.split()[3] for line in f if line.strip().startswith('TITEL')]
-    elements = [name.split('/')[0].split('_')[0] for name in names]
-    return elements
-
-
-def direct_to_cartesian(lattice_matrix, positions_direct):
-    """Convert fractional (Direct) coordinates to Cartesian coordinates.
-
-    Uses the relation:  r_cart = r_direct @ lattice_matrix
-
-    Parameters
-    ----------
-    lattice_matrix    : np.ndarray, shape (3, 3) — row vectors of the lattice in Å
-    positions_direct  : np.ndarray, shape (N, 3) — fractional coordinates
-
-    Returns
-    -------
-    positions_cartesian : np.ndarray, shape (N, 3) — Cartesian coordinates in Å
-    """
-
-    positions = positions_direct % 1.0
-    positions_cartesian = positions @ lattice_matrix
-
-    return positions_cartesian
-
-
-def cartesian_to_direct(lattice_matrix, positions_cartesian):
-    """Convert Cartesian coordinates to fractional (Direct) coordinates.
-
-    Uses the relation:  r_direct = r_cart @ lattice_matrix⁻¹
-
-    Parameters
-    ----------
-    lattice_matrix      : np.ndarray, shape (3, 3) — row vectors of the lattice in Å
-    positions_cartesian : np.ndarray, shape (N, 3) — Cartesian coordinates in Å
-
-    Returns
-    -------
-    positions_direct : np.ndarray, shape (N, 3) — fractional coordinates in [0, 1)
-    """
-
-    positions_direct = (positions_cartesian @ np.linalg.inv(lattice_matrix)) % 1.0
-
-    return positions_direct
-
-
-def get_vacuum_index():
-    """
-    Prompt the user to specify whether the system is a 2D material.
-
-    If 2D, asks for the vacuum direction (a, b, or c) and returns the
-    corresponding axis index. If 3D, returns None.
-
-    Returns
-    -------
-    int or None
-        0 for a, 1 for b, 2 for c, or None for 3D bulk material.
-    """
-    while True:
-        dim = input("2D materials or not (Y/N): ").strip().lower()
-        if dim.startswith('y'):
-            while True:
-                vacuum = input("Enter vacuum direction (a/b/c): ").strip().lower()
-                if vacuum in ("a", "b", "c"):
-                    break
-                else:
-                    print("ERROR! Input must be a, b, or c!")
-            return {"a": 0, "b": 1, "c": 2}[vacuum]
-        elif dim.startswith('n'):
-            return None
-        else:
-            print("ERROR! Input must be Y or N!")
-
-
-def unwrap(positions_direct):
-    """Reconstruct a contiguous cluster by unwrapping periodic boundary conditions.
-
-    Along each axis, the largest gap between atoms is taken as the empty space
-    (vacuum, or the space around a small group), and the atoms are made
-    contiguous across it. Works for any thickness smaller than the cell and
-    does not depend on atom order. Atom[0] keeps its original coordinate.
-
-    Parameters
-    ----------
-    positions_direct : np.ndarray (N, 3) — fractional coordinates in [0, 1)
-
-    Returns
-    -------
-    reference : np.ndarray (3,)   — fractional coordinate of atom[0]
-    unwrapped : np.ndarray (N, 3) — unwrapped fractional coordinates
-    """
-
-    reference = np.copy(positions_direct[0])
-    unwrapped = np.empty_like(positions_direct)
-    for i in range(3):
-        frac = positions_direct[:, i] % 1.0
-        order = np.sort(frac)
-        gaps = np.diff(np.append(order, order[0] + 1.0))
-        bottom = order[(np.argmax(gaps) + 1) % len(order)]
-        unwrapped[:, i] = reference[i] + ((frac - bottom) % 1.0 - (frac[0] - bottom) % 1.0)
-
-    return reference, unwrapped
-
-
-def shift_sheet(positions_direct, vacuum):
-    """Shift a 2D sheet so the vacuum direction is centered at 0.5 and the
-    periodic directions start at origin.
-
-    Intended for 2D periodic systems (monolayers, slabs) where the structure
-    is periodic in two directions and has vacuum in one direction.
-    The user is prompted to select the vacuum direction.
-
-    Parameters
-    ----------
-    positions_direct : np.ndarray (N, 3) — fractional coordinates in [0, 1)
-    vacuum           : int, axis index of vacuum direction (0, 1, or 2)
-
-    Returns
-    -------
-    np.ndarray (N, 3) — shifted fractional coordinates in [0, 1)
-    """
-
-    reference, unwrapped = unwrap(positions_direct)
-    center = np.mean(unwrapped, axis=0)
-    periodic = [i for i in range(3) if i != vacuum]
-    new = np.copy(unwrapped)
-    new[:, periodic] = unwrapped[:, periodic] - reference[periodic]
-    new[:, vacuum]   = unwrapped[:, vacuum] - center[vacuum] + 0.5
-
-    return new % 1.0
-
-
 VDW_RADIUS = {
     'H':  1.20, 'He': 1.43, 'Li': 2.12, 'Be': 1.98, 'B':  1.91, 'C':  1.77,
     'N':  1.66, 'O':  1.50, 'F':  1.46, 'Ne': 1.58, 'Na': 2.50, 'Mg': 2.51,
@@ -330,284 +56,310 @@ VDW_RADIUS = {
 }
 
 
-def compute_2d_thickness(lattice_matrix, species, positions_cartesian, vac_idx):
-    """Compute the effective 2D layer thickness using Alvarez vdW radii.
+def read_POSCAR(filepath):
+    """Read a VASP4/5/6 POSCAR into a dictionary.
 
-    Atomic positions are projected onto the unit normal of the ab-plane to
-    correctly handle non-orthogonal cells where the c vector is tilted.
-    The renormalization factor accounts for this tilt.
-
-    Thickness formula:
-        t_eff = z_range + r_vdW_top + r_vdW_bottom
-
-    Renormalization factor:
-        factor_2d = (c · n̂) / t_eff
-        where n̂ = (a × b) / |a × b|  (unit normal to the ab-plane)
-
-    Parameters
-    ----------
-    lattice_matrix      : ndarray, shape (3, 3) — row vectors of the lattice in Å
-    species             : list of str, element symbol per atom
-    positions_cartesian : ndarray, shape (N, 3) — Cartesian coordinates in Å
-    vac_idx            : int, axis index of vacuum direction (0, 1, or 2)
-
-    Returns
-    -------
-    factor_2d : float, renormalization factor to convert 3D to effective 2D properties
-    t_eff     : float, effective 2D layer thickness in Å (vdW-corrected)
-    c_proj     : float, projection of the lattice vector along vac_idx onto the normal in Å
-    z_range    : float, atomic span along the normal in Å (max - min of projected positions)
-    projected  : ndarray, shape (N,), atomic positions projected onto the normal in Å
+    Handles 1 or 3 scaling factors (negative = target volume), Selective Dynamics,
+    and Direct or Cartesian input. Lattice vectors are rows, in Å.
     """
+    if not os.path.exists(filepath):
+        print(f"ERROR!\nFile: {filepath} does not exist.")
+        exit(1)
 
-    # Unit normal to the ab-plane
-    in_plane = [i for i in range(3) if i != vac_idx]
-    area_vector = np.cross(lattice_matrix[in_plane[0]], lattice_matrix[in_plane[1]])
-    vector_n    = area_vector / np.linalg.norm(area_vector)
+    with open(filepath, 'r') as f:
+        lines = f.readlines()
 
-    # Projection of c onto the normal (scalar thickness of the periodic cell)
-    c_proj = np.abs(lattice_matrix[vac_idx] @ vector_n)
+    try:
+        # Scaling factor: 1 value, or 3 values for the x, y, z components
+        scale = np.array(lines[1].split(), dtype=float)
+        if len(scale) not in (1, 3) or not scale.all():
+            print("ERROR! The scaling factor must be 1 or 3 non-zero numbers.")
+            exit(1)
+        lattice_matrix = np.array([line.split()[:3] for line in lines[2:5]], dtype=float)
+        if len(scale) == 1 and scale[0] < 0:
+            scale = np.cbrt(-scale / np.abs(np.linalg.det(lattice_matrix)))
+        lattice_matrix = lattice_matrix * scale
 
-    # Project all atomic positions onto the normal
-    projected = positions_cartesian @ vector_n
+        if lines[5].split()[0].isdecimal():
+            # VASP4 has no element line: use POTCAR, or ask
+            atom_counts = [int(x) for x in lines[5].split()]
+            start = 6
+            elements = read_POTCAR(os.path.join(os.path.dirname(os.path.abspath(filepath)), "POTCAR"))
+            if elements is None or len(elements) != len(atom_counts):
+                elements = [None] * len(atom_counts)
+                while None in elements:
+                    missing = [i for i, e in enumerate(elements) if e is None]
+                    names = input(f"Enter the name of species No. {missing[0] + 1:>3}: ").split()
+                    for name, idx in zip(names, missing):
+                        if name in _ELEMENT_SYMBOLS:
+                            elements[idx] = name
+                        else:
+                            print("ERROR! The name of species must be a valid element symbol.")
+        else:
+            # Strip POTCAR suffixes such as '_pv' or '/hash'
+            elements = [name.split('/')[0].split('_')[0] for name in lines[5].split()]
+            atom_counts = [int(x) for x in lines[6].split()]
+            start = 7
+        if len(elements) != len(atom_counts):
+            raise ValueError
+        total_atoms = sum(atom_counts)
 
-    # Identify outermost atoms
-    idx_top = np.argmax(projected)
-    idx_bot = np.argmin(projected)
-    z_range = projected[idx_top] - projected[idx_bot]
+        # As in VASP, only the first letter counts: S = Selective dynamics, C or K = Cartesian
+        selective_dynamics = lines[start].strip().lower().startswith('s')
+        start += selective_dynamics
+        is_direct = not lines[start].strip().lower().startswith(('c', 'k'))
+        rows = [lines[start + 1 + i].split() for i in range(total_atoms)]
+        positions = np.array([row[:3] for row in rows], dtype=float).reshape(total_atoms, 3)
+        flags = np.array([row[3:6] for row in rows]).reshape(total_atoms, 3) if selective_dynamics else None
+    except (IndexError, ValueError):
+        print(f"ERROR!\nFile: {filepath} is incomplete or not in POSCAR format.")
+        exit(1)
 
-    # vdW radii; fall back to 2.00 Å if element not in table
-    for element in dict.fromkeys((species[idx_top], species[idx_bot])):
+    if is_direct:
+        positions_direct = positions % 1.0
+        # A tiny negative value (-1e-17) wraps to exactly 1.0; the second % brings it back to 0
+        positions_cartesian = (positions_direct % 1.0) @ lattice_matrix
+    else:
+        positions_cartesian = positions * scale
+        positions_direct = (positions_cartesian @ np.linalg.inv(lattice_matrix)) % 1.0
+
+    return {"lattice_matrix":      lattice_matrix,
+            "elements":            elements,
+            "atom_counts":         atom_counts,
+            "total_atoms":         total_atoms,
+            "is_direct":           is_direct,
+            "positions_cartesian": positions_cartesian,
+            "positions_direct":    positions_direct,
+            "species":             [e for e, n in zip(elements, atom_counts) for _ in range(n)],
+            "selective_dynamics":  selective_dynamics,
+            "flags":               flags}
+
+
+def read_POTCAR(filepath):
+    """Return the element symbols from the TITEL lines, or None if there is no POTCAR."""
+    if not os.path.exists(filepath):
+        return None
+
+    with open(filepath, 'r') as f:
+        names = [line.split()[3] for line in f if line.strip().startswith('TITEL')]
+    return [name.split('/')[0].split('_')[0] for name in names]
+
+
+def unwrap(positions_direct):
+    """Return the atoms in one piece, not cut by the cell boundary (fractional).
+
+    Along each axis the largest gap between atoms is taken as the empty space.
+    The first atom keeps its coordinates.
+    """
+    frac = positions_direct % 1.0
+    order = np.sort(frac, axis=0)
+    gaps = np.diff(order, axis=0, append=order[:1] + 1.0)
+    bottom = order[(np.argmax(gaps, axis=0) + 1) % len(order), range(3)]
+    unwrapped = (frac - bottom) % 1.0
+
+    return positions_direct[0] + (unwrapped - unwrapped[0])
+
+
+def vdw_radii(species):
+    """Return the Alvarez vdW radius of each atom in Å (2.00 with a REMIND if not tabulated)."""
+    for element in dict.fromkeys(species):
         if element not in VDW_RADIUS:
             print(f"REMIND! No Alvarez vdW radius for {element}. Using 2.00 Angstrom.")
-    r_top = VDW_RADIUS.get(species[idx_top], 2.00)
-    r_bot = VDW_RADIUS.get(species[idx_bot], 2.00)
-
-    t_eff     = z_range + r_top + r_bot
-    factor_2d = c_proj / t_eff
-
-    return factor_2d, t_eff, c_proj, z_range, projected
+    return np.array([VDW_RADIUS.get(element, 2.00) for element in species])
 
 
-def get_vacuum_thickness(lattice_matrix, species, positions_cartesian, positions_direct, vac_idx):
+def check_vacuum(poscar, vac_idx):
+    """Compare the chosen vacuum direction with the largest empty gap between the atoms.
+
+    Returns None to ask again, or a note for the output ("" if the choice agrees). The
+    gaps are measured along the normal of the other two lattice vectors.
     """
-    Reduce the vacuum gap along vac_idx to a target thickness.
+    order = np.sort(poscar["positions_direct"] % 1.0, axis=0)
+    heights = 1 / np.linalg.norm(np.linalg.inv(poscar["lattice_matrix"]), axis=0)
+    gaps = np.diff(order, axis=0, append=order[:1] + 1.0).max(axis=0) * heights
+    table = ", ".join(f"{axis} = {gap:.2f} Å" for axis, gap in zip("abc", gaps))
+    if gaps.max() < 5:
+        print(f"WARNING! The largest empty gap between the atoms is only {gaps.max():.2f} Å. Is this a bulk material?")
+    elif np.sum(gaps >= 5) > 1:
+        print(f"WARNING! More than one direction has a large empty gap ({table}). Is this a 1D or 0D material?")
+    if gaps[vac_idx] > gaps.max() - 0.01:
+        return ""
 
-    Computes the effective 2D layer thickness (vdW-corrected) and offers
-    it as the default new cell length along vac_idx. Rescales the lattice
-    vector and atomic positions (already centered at 0.5 by shift_sheet)
-    accordingly. The thickness must be larger than the atomic span; a value
-    equal to or smaller than the span leaves no vacuum, so atoms would touch or
-    overlap across the periodic boundary. Invalid values are asked for again.
-
-    Parameters
-    ----------
-    lattice_matrix      : ndarray, shape (3, 3) — row vectors of the lattice in Å
-    species             : list of str, element symbol per atom
-    positions_cartesian : ndarray, shape (N, 3) — Cartesian coordinates in Å
-    positions_direct    : ndarray, shape (N, 3) — fractional coordinates in [0, 1)
-    vac_idx             : int, axis index of vacuum direction (0, 1, or 2)
-
-    Returns
-    -------
-    lattice_matrix   : ndarray (3, 3), with lattice_matrix[vac_idx] rescaled
-    positions_direct : ndarray (N, 3), rescaled along vac_idx, wrapped to [0,1)
-    """
-    _, t_eff, c_proj, z_range, _ = compute_2d_thickness(lattice_matrix, species, positions_cartesian, vac_idx)
-
-    print(f"Effective 2D thickness: {t_eff:.6f} Angstrom")
-    print(f"Atomic span (z_range):  {z_range:.6f} Angstrom")
-
+    chosen, detected = "abc"[vac_idx], "abc"[np.argmax(gaps)]
+    print(f"WARNING! You chose {chosen}, but the largest empty gap is along {detected} ({table}).")
     while True:
-        choice = input("Use effective thickness as new cell thickness? (Y/N): ").strip().lower()
-        if choice.startswith('y'):
-            new_length = t_eff   # always larger than z_range (vdW radii > 0)
-            break
-
-        if choice.startswith('n'):
-            print(f"REMIND! The cell thickness must be larger than the atomic span ({z_range:.6f} Å).")
-            while True:
-                try:
-                    new_length = float(input("Enter target cell thickness in Angstrom: "))
-                    if new_length > z_range + 1e-4:   # tolerance: span carries float error
-                        break
-                    else:
-                        print(f"ERROR! Target thickness ({new_length:.6f} Å) must be "
-                              f"larger than the atomic span ({z_range:.6f} Å). Try again.")
-                except ValueError:
-                    print("ERROR! Invalid input. Please enter a number.")
-            break
-
+        answer = input(f"Continue with {chosen}? (Y/N): ").strip().lower()
+        if answer.startswith('y'):
+            return f"WARNING! {chosen} was chosen as the vacuum, but the largest empty gap is along {detected} ({table})"
+        if answer.startswith('n'):
+            return None
         print("ERROR! Input must be Y or N!")
 
-    scale_factor = new_length / c_proj
 
-    new_lattice_matrix = lattice_matrix.copy()
-    new_lattice_matrix[vac_idx] *= scale_factor
+def compute_2d_thickness(poscar, vac_idx):
+    """Return the effective thickness, the atomic span, the cell height (Å) and the edge atoms.
 
-    new_positions_direct = positions_direct.copy()
-    new_positions_direct[:, vac_idx] = 0.5 + (new_positions_direct[:, vac_idx] - 0.5) / scale_factor
-    new_positions_direct %= 1.0
-
-    return new_lattice_matrix, new_positions_direct
-
-
-def get_ngrid(reciprocal_matrix, index):
+    The thickness is the distance between the outermost vdW sphere surfaces, along the
+    normal of the layer: max(height + radius) - min(height - radius).
     """
-    Prompt the user for a q-point spacing and compute the q-point mesh.
+    normal = np.cross(*np.delete(poscar["lattice_matrix"], vac_idx, axis=0))
+    c_proj = abs(poscar["lattice_matrix"][vac_idx] @ normal) / np.linalg.norm(normal)
+    heights = unwrap(poscar["positions_direct"])[:, vac_idx] * c_proj
+    radii = vdw_radii(poscar["species"])
+    top, bottom = np.argmax(heights + radii), np.argmin(heights - radii)
+    t_eff = (heights[top] + radii[top]) - (heights[bottom] - radii[bottom])
+    edges = f"{poscar['species'][top]} {top + 1} and {poscar['species'][bottom]} {bottom + 1}"
+    return t_eff, np.ptp(heights), c_proj, edges
 
-    The mesh size along each reciprocal direction is computed as:
-        n_i = round(|b_i| / (spacing * 2π))
-    where |b_i| is the length of the i-th reciprocal lattice vector in
-    units of 2π/Å and spacing is in units of 2π/Å.
-    The vacuum direction (if any) is forced to 1.
 
-    Parameters
-    ----------
-    reciprocal_matrix : ndarray (3, 3), reciprocal lattice vectors as rows
-                        in units of 2π/Å
-    index             : int or None, axis index of the vacuum direction,
-                        or None for 3D
+def ask_yes_no(prompt):
+    """Ask a yes/no question; return True for yes."""
+    while not (answer := input(prompt).strip().lower()).startswith(('y', 'n')):
+        print("ERROR! Input must be Y or N!")
+    return answer.startswith('y')
 
-    Returns
-    -------
-    ngrid : list of int, q-point mesh size [n1, n2, n3]
-    """
+
+def ask_vacuum(poscar):
+    """Ask for the vacuum direction; return its index and a note if it looks wrong (None for 3D)."""
+    if not ask_yes_no("2D materials or not (Y/N): "):
+        return None, ""
     while True:
-        spacing = input("Enter q-point spacing in 2π/Å: ").strip()
+        while (vacuum := input("Enter vacuum direction (a/b/c): ").strip().lower()) not in ('a', 'b', 'c'):
+            print("ERROR! Input must be a, b, or c!")
+        note = check_vacuum(poscar, "abc".index(vacuum))
+        if note is not None:
+            return "abc".index(vacuum), note
+
+
+def ask_cell_thickness(t_eff, z_range):
+    """Ask for the automatic or a manual cell thickness; return it (Å) and its source."""
+    print("\nLayer thickness:")
+    print(f"  [1] Auto — vdW effective thickness ({t_eff:.4f} Å)")
+    print("  [2] Manual — enter thickness in Å")
+    while (choice := input("Select (1 or 2): ").strip()) not in ('1', '2'):
+        print("  ERROR! Please enter 1 or 2.")
+    if choice == '1':
+        return t_eff, "auto (vdW)"
+
+    # Without space left over, atoms would touch their images in the next cell
+    print(f"REMIND! The cell thickness must be larger than the atomic span ({z_range:.6f} Å).")
+    while True:
         try:
-            qspacing = float(spacing) * 2 * np.pi
-            if qspacing > 0:
-                ngrid = []
-                for i in range(3):
-                    if i == index:
-                        ngrid.append(1)
-                    else:
-                        n = max(1, int(np.round(np.linalg.norm(reciprocal_matrix[i]) / qspacing)))
-                        ngrid.append(n)
-                return ngrid
-            else:
-                print("ERROR! Spacing must be positive.")
+            thickness = float(input("Enter target cell thickness in Angstrom: "))
         except ValueError:
             print("ERROR! Invalid input. Please enter a number.")
+            continue
+        if z_range + 1e-4 < thickness < np.inf:
+            return thickness, "manual"
+        print(f"ERROR! Target thickness ({thickness:.6f} Å) must be "
+              f"larger than the atomic span ({z_range:.6f} Å). Try again.")
 
 
-def get_supercell_matrix():
+def reduce_vacuum(poscar, vac_idx, note):
+    """Return the lattice and fractional positions with the cell height set to the layer thickness.
+
+    The middle of the layer goes to 0.5 along the vacuum, and the first atom to 0 along the
+    other two directions.
     """
-    Prompt the user for a supercell matrix used in the force constant calculation.
+    t_eff, z_range, c_proj, edges = compute_2d_thickness(poscar, vac_idx)
+    print(f"Effective 2D thickness: {t_eff:.6f} Angstrom (between the outermost vdW spheres: {edges})")
+    print(f"Atomic span (z_range):  {z_range:.6f} Angstrom")
+    thickness, source = ask_cell_thickness(t_eff, z_range)
 
-    Expects 3 positive integers corresponding to the supercell expansion
-    along each lattice direction, matching the supercell used in VASP
-    for the force constant calculation.
+    print("\n  2D cell summary:")
+    print(f"    Vacuum direction            : {'abc'[vac_idx]}")
+    print(f"    Cell height along normal    : {c_proj:.4f} Å")
+    print(f"    z range (atom-atom)         : {z_range:.4f} Å")
+    print(f"    New cell height             : {thickness:.4f} Å  [{source}]")
+    if note:
+        print(f"    {note}")
+    print("")
 
-    Returns
-    -------
-    supercell_matrix : str, space-separated integers e.g. "4 4 4"
-    """
+    scale = thickness / c_proj
+    lattice_matrix = poscar["lattice_matrix"].copy()
+    lattice_matrix[vac_idx] *= scale
+    positions = poscar["positions_direct"] - poscar["positions_direct"][0]
+    layer = unwrap(poscar["positions_direct"])[:, vac_idx]
+    positions[:, vac_idx] = 0.5 + (layer - (layer.max() + layer.min()) / 2) / scale
+    # A tiny negative value wraps to exactly 1.0; the second % brings it back to 0
+    return lattice_matrix, positions % 1.0 % 1.0
+
+
+def ask_ngrid(lattice_matrix, vac_idx):
+    """Ask for the q-point spacing (2π/Å) and return the mesh; it is 1 along the vacuum."""
+    lengths = np.linalg.norm(np.linalg.inv(lattice_matrix), axis=0)
     while True:
-        supercell_matrix = input("Enter Supercell Matrix (3 elements): ")
         try:
-            check_supercell = np.array(list(map(int, supercell_matrix.split())))
-            if len(check_supercell) == 3 and all(val > 0 for val in check_supercell):
-                return supercell_matrix
-            else:
-                print("ERROR! Input must be 3 components and positive integers!")
+            spacing = float(input("Enter q-point spacing in 2π/Å: "))
+        except ValueError:
+            print("ERROR! Invalid input. Please enter a number.")
+            continue
+        if spacing > 0:
+            return [1 if i == vac_idx else max(1, int(np.round(length / spacing))) for i, length in enumerate(lengths)]
+        print("ERROR! Spacing must be positive.")
+
+
+def ask_supercell():
+    """Ask for the supercell of the force constants, e.g. '4 4 1'."""
+    while True:
+        try:
+            supercell = [int(x) for x in input("Enter Supercell Matrix (3 elements): ").split()]
         except ValueError:
             print("ERROR! Invalid input. Please enter integer numbers separated by spaces.")
+            continue
+        if len(supercell) == 3 and min(supercell) > 0:
+            return supercell
+        print("ERROR! Input must be 3 components and positive integers!")
 
 
-def get_phonon_flags():
-    """
-    Prompt the user for the phonon process order and generate the
-    corresponding ShengBTE &flags namelist block.
+def ask_phonon_flags():
+    """Ask for 3- or 4-phonon scattering and return the last lines of the &flags namelist.
 
-    For 3-phonon: sets convergence=.true. and nthreads=-1 (use all threads).
-    For 4-phonon: asks for CPU or GPU parallelization. CPU sets
-    convergence=.true., GPU sets convergence=.false. (iterative solver
-    not supported on GPU).
-
-    Returns
-    -------
-    str : the closing portion of the &flags namelist block including &end
+    The iterative solver of FourPhonon does not work on a GPU.
     """
     while True:
-        n_phonon = input("Enter n phonon process: ")
         try:
-            n_phonon = int(n_phonon)
-            if n_phonon == 3:
-                return """        convergence=.true.
-        nthreads=-1
-&end"""
-            elif n_phonon == 4:
-                while True:
-                    device = input("Enter parallel devices (CPU/GPU): ").strip().upper()
-                    if device.startswith('C'):
-                        print("Your parallel devices use CPU.")
-                        convergence = '.true.'
-                        break
-                    elif device.startswith('G'):
-                        print("Your parallel devices use GPU.")
-                        convergence = '.false.'
-                        break
-                    else:
-                        print("ERROR! Input must be CPU or GPU!")
-                return f"""        convergence={convergence}
-        four_phonon=.true.
-        four_phonon_iteration={convergence}
-&end"""
-            else:
-                print("ERROR! Input must be 3 or 4!")
+            n_phonon = int(input("Enter n phonon process: "))
         except ValueError:
             print("ERROR! Invalid input. Please enter integer numbers.")
+            continue
+        if n_phonon in (3, 4):
+            break
+        print("ERROR! Input must be 3 or 4!")
+    if n_phonon == 3:
+        return "        convergence=.true.\n        nthreads=-1\n&end"
+
+    while not (device := input("Enter parallel devices (CPU/GPU): ").strip().upper()).startswith(('C', 'G')):
+        print("ERROR! Input must be CPU or GPU!")
+    is_cpu = device.startswith('C')
+    print(f"Your parallel devices use {'CPU' if is_cpu else 'GPU'}.")
+    convergence = '.true.' if is_cpu else '.false.'
+    return (f"        convergence={convergence}\n        four_phonon=.true.\n"
+            f"        four_phonon_iteration={convergence}\n&end")
 
 
-def write_CONTROL(filepath, lattice_matrix, species, positions_direct,
-                  ngrid, supercell_matrix, phonon_flags):
-    """
-    Write the ShengBTE CONTROL file in Fortran namelist format.
+def write_CONTROL(filepath, lattice_matrix, species, positions, ngrid, supercell, phonon_flags):
+    """Write the CONTROL file of ShengBTE (lfactor 0.1 = Å to nm).
 
-    Constructs the &allocations, &crystal, &parameters, and &flags
-    namelists and writes them to the specified file. The lattice factor
-    lfactor is set to 0.1 to convert Angstrom to nanometers as required
-    by ShengBTE. Elements are the unique species in first-appearance order;
-    atom order is kept so types/positions match the force constant files.
-
-    Parameters
-    ----------
-    filepath         : str, output file path
-    lattice_matrix   : ndarray (3, 3), lattice vectors as rows in Angstrom
-    species          : list of str, element symbol per atom
-    positions_direct : ndarray (N, 3), fractional coordinates in [0, 1)
-    ngrid            : list of int, q-point mesh [n1, n2, n3]
-    supercell_matrix : str, space-separated supercell expansion integers
-    phonon_flags     : str, closing &flags namelist content including &end
+    The atoms keep the POSCAR order, because the force constant files use it.
     """
     elements = list(dict.fromkeys(species))
-    total_atoms = len(species)
-    elements_str = " ".join([f'"{element}"' for element in elements])
-    types = " ".join([str(elements.index(s) + 1) for s in species])
-
-    control = "&allocations"
-    control += f"""\n        nelements= {len(elements)},
-        natoms= {total_atoms},
-        ngrid(:)= {ngrid[0]} {ngrid[1]} {ngrid[2]}
+    vectors = "".join("        lattvec(:,{})= {:.16f}  {:.16f}  {:.16f},\n".format(i, *vector)
+                      for i, vector in enumerate(lattice_matrix, start=1))
+    atoms = ",\n".join("        positions(:,{})= {:.16f}  {:.16f}  {:.16f}".format(i, *position)
+                       for i, position in enumerate(positions, start=1))
+    with open(filepath, 'w') as o:
+        o.write(f"""&allocations
+        nelements= {len(elements)},
+        natoms= {len(species)},
+        ngrid(:)= {' '.join(map(str, ngrid))}
 &end
 &crystal
-        lfactor={.1:.16f},
-"""
-
-    for i, vec in enumerate(lattice_matrix, 1):
-        control += f"        lattvec(:,{i})= {vec[0]:.16f}  {vec[1]:.16f}  {vec[2]:.16f},\n"
-
-    control += f"""        elements= {elements_str}
-        types= {types},
-"""
-
-    for i, position in enumerate(positions_direct, 1):
-        comma = "," if i < total_atoms else ""
-        control += f"        positions(:,{i})= {position[0]:.16f}  {position[1]:.16f}  {position[2]:.16f}{comma}\n"
-
-    control += f"""        scell(:)= {supercell_matrix}
+        lfactor={0.1:.16f},
+{vectors}        elements= {' '.join(f'"{element}"' for element in elements)}
+        types= {' '.join(str(elements.index(element) + 1) for element in species)},
+{atoms}
+        scell(:)= {' '.join(map(str, supercell))}
 &end
 &parameters
         T=300.
@@ -619,41 +371,23 @@ def write_CONTROL(filepath, lattice_matrix, species, positions_direct,
         autoisotopes=.true.
         nanowire=.false.
         onlyharmonic=.false.
-"""
-    control += phonon_flags
-
-    with open(filepath, 'w') as o:
-        o.write(control)
+{phonon_flags}""")
 
 
 def main():
-    """
-    Parses arguments, reads the POSCAR, collects user inputs interactively, and writes the CONTROL file.
-    """
+    """Read the POSCAR, ask for the settings, and write CONTROL.initial."""
     if '-h' in argv or '--help' in argv or len(argv) != 2:
         usage()
 
     poscar = read_POSCAR(argv[1])
-    vac_idx = get_vacuum_index()
-
+    lattice_matrix, positions = poscar["lattice_matrix"], poscar["positions_direct"]
+    vac_idx, note = ask_vacuum(poscar)
     if vac_idx is not None:
-        shifted_positions_direct = shift_sheet(poscar["positions_direct"], vac_idx)
-        shifted_positions_cartesian = direct_to_cartesian(poscar["lattice_matrix"], shifted_positions_direct)
-        new_lattice_matrix, new_positions_direct = get_vacuum_thickness(poscar["lattice_matrix"], poscar["species"], shifted_positions_cartesian, shifted_positions_direct, vac_idx)
-    else:
-        new_lattice_matrix = poscar["lattice_matrix"]
-        new_positions_direct = poscar["positions_direct"]
+        lattice_matrix, positions = reduce_vacuum(poscar, vac_idx, note)
 
-    reciprocal_matrix = 2. * np.pi * np.linalg.inv(new_lattice_matrix).T
-    ngrid = get_ngrid(reciprocal_matrix, vac_idx)
-    supercell_matrix = get_supercell_matrix()
-    phonon_flags = get_phonon_flags()
-
-    output_file = "CONTROL.initial"
-    write_CONTROL(output_file, new_lattice_matrix, poscar["species"],
-                  new_positions_direct, ngrid, supercell_matrix, phonon_flags)
-
-    print(f"Written: {output_file}")
+    write_CONTROL("CONTROL.initial", lattice_matrix, poscar["species"], positions,
+                  ask_ngrid(lattice_matrix, vac_idx), ask_supercell(), ask_phonon_flags())
+    print("Written: CONTROL.initial")
 
 
 if __name__ == "__main__":
