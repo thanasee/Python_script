@@ -1,7 +1,6 @@
 #!/usr/bin/env python
 
 from sys import argv, exit
-from fractions import Fraction
 import os
 import readline
 import numpy as np
@@ -44,115 +43,71 @@ _ELEMENT_SYMBOLS = [
 
 
 def read_POSCAR(filepath):
-    """Read a VASP POSCAR file and return its contents as a dictionary.
+    """Read a VASP4/5/6 POSCAR into a dictionary.
 
-    Supports both VASP4 (no element line) and VASP5 (with element line) formats,
-    scalar and negative (volume-based) scaling factors, a 3-component scaling
-    vector, Selective Dynamics, and both Direct and Cartesian coordinate modes.
-
-    Parameters
-    ----------
-    filepath : str
-        Path to the POSCAR file to read.
-
-    Returns
-    -------
-    dict with keys:
-        lattice_matrix      : np.ndarray, shape (3, 3)  — lattice vectors in Å
-        elements            : list[str]                 — element symbols
-        atom_counts         : list[int]                 — number of atoms per element
-        total_atoms         : int                       — total number of atoms
-        is_direct           : bool                      — whether Direct coordinates are used
-        positions_cartesian : np.ndarray, shape (N, 3)  — Cartesian coordinates in Å
-        positions_direct    : np.ndarray, shape (N, 3)  — fractional coordinates
-        species             : list[str]                 — element symbol per atom
-        selective_dynamics  : bool                      — whether Selective Dynamics is present
-        flags               : np.ndarray or None        — T/F flags per atom, or None
+    Handles 1 or 3 scaling factors (negative = target volume), Selective Dynamics,
+    and Direct or Cartesian input. Lattice vectors are rows, in Å.
     """
     if not os.path.exists(filepath):
         print(f"ERROR!\nFile: {filepath} does not exist.")
         exit(1)
 
-    with open(filepath, 'r') as poscar:
-        lines = poscar.readlines()
+    with open(filepath, 'r') as f:
+        lines = f.readlines()
 
-    # Parse the scaling factor (line 2):
-    # - 1 value  : uniform scalar; negative means target volume in Å**3
-    # - 3 values : per-axis scale applied row-wise to the lattice matrix
-    if len(lines[1].split()) == 1:
-        raw_scale = float(lines[1])
-        raw_lattice_matrix = np.array([[float(x) for x in line.split()]
-                                       for line in lines[2:5]])
-        if raw_scale < 0:
-            volume = np.abs(np.linalg.det(raw_lattice_matrix))
-            scale = np.cbrt(np.abs(raw_scale) / volume)
-        elif raw_scale == 0:
-            print("ERROR! The scaling factor must be not zero.")
+    try:
+        # Scaling factor: 1 value, or 3 values for the x, y, z components
+        scale = np.array(lines[1].split(), dtype=float)
+        if len(scale) not in (1, 3) or not scale.all():
+            print("ERROR! The scaling factor must be 1 or 3 non-zero numbers.")
             exit(1)
+        lattice_matrix = np.array([line.split()[:3] for line in lines[2:5]], dtype=float)
+        if len(scale) == 1 and scale[0] < 0:
+            scale = np.cbrt(-scale / np.abs(np.linalg.det(lattice_matrix)))
+        lattice_matrix = lattice_matrix * scale
+
+        if lines[5].split()[0].isdecimal():
+            # VASP4 has no element line: use POTCAR, or ask
+            atom_counts = [int(x) for x in lines[5].split()]
+            start = 6
+            elements = read_POTCAR(os.path.join(os.path.dirname(os.path.abspath(filepath)), "POTCAR"))
+            if elements is None or len(elements) != len(atom_counts):
+                elements = [None] * len(atom_counts)
+                while None in elements:
+                    missing = [i for i, e in enumerate(elements) if e is None]
+                    names = input(f"Enter the name of species No. {missing[0] + 1:>3}: ").split()
+                    for name, idx in zip(names, missing):
+                        if name in _ELEMENT_SYMBOLS:
+                            elements[idx] = name
+                        else:
+                            print("ERROR! The name of species must be a valid element symbol.")
         else:
-            scale = raw_scale
-        lattice_matrix = raw_lattice_matrix * scale
-    elif len(lines[1].split()) == 3:
-        scale = np.array(list(map(float, lines[1].split())))
-        lattice_matrix = np.array([[float(x) * scale[i] for i, x in enumerate(line.split())]
-                                   for line in lines[2:5]])
-    else:
-        print("ERROR! The scaling factor must be 1 or 3 components.")
+            # Strip POTCAR suffixes such as '_pv' or '/hash'
+            elements = [name.split('/')[0].split('_')[0] for name in lines[5].split()]
+            atom_counts = [int(x) for x in lines[6].split()]
+            start = 7
+        if len(elements) != len(atom_counts):
+            raise ValueError
+        total_atoms = sum(atom_counts)
+
+        # As in VASP, only the first letter counts: S = Selective dynamics, C or K = Cartesian
+        selective_dynamics = lines[start].strip().lower().startswith('s')
+        start += selective_dynamics
+        is_direct = not lines[start].strip().lower().startswith(('c', 'k'))
+        rows = [lines[start + 1 + i].split() for i in range(total_atoms)]
+        positions = np.array([row[:3] for row in rows], dtype=float).reshape(total_atoms, 3)
+        flags = np.array([row[3:6] for row in rows]).reshape(total_atoms, 3) if selective_dynamics else None
+    except (IndexError, ValueError):
+        print(f"ERROR!\nFile: {filepath} is incomplete or not in POSCAR format.")
         exit(1)
 
-    # Detect VASP4 vs VASP5 format by checking whether line 6 starts with a number.
-    # VASP4 has no element-symbol line, so the user is prompted for species names.
-    is_number = lines[5].split()[0].isdecimal()
-    if is_number:
-        # VASP4 format: no element line -> try POTCAR, else prompt user
-        atom_counts = [int(x) for x in lines[5].split()]
-        potcar_path = os.path.join(os.path.dirname(os.path.abspath(filepath)), "POTCAR")
-        elements = read_POTCAR(potcar_path)
-        if elements is None or len(elements) != len(atom_counts):
-            elements = [None] * len(atom_counts)
-            while None in elements:
-                missing = [i for i, e in enumerate(elements) if e is None]
-                names = input(f"Enter the name of species No. {missing[0] + 1:>3}: ").strip().split()
-                for name, idx in zip(names, missing):
-                    if name in _ELEMENT_SYMBOLS:
-                        elements[idx] = name
-                    else:
-                        print("ERROR! The name of species must be a valid element symbol.")
-        selective_dynamics = lines[6].lower().startswith('s')
-        position_start = 8 if selective_dynamics else 7
-    else:
-        # VASP5 format: element symbols present.
-        # Strip potential PAW/GGA suffixes such as '_pv' or '/GGA'.
-        names = lines[5].split()
-        elements = [name.split('/')[0].split('_')[0] for name in names]
-        atom_counts = [int(x) for x in lines[6].split()]
-        selective_dynamics = lines[7].lower().startswith('s')
-        position_start = 9 if selective_dynamics else 8
-
-    # Read atomic positions
-    total_atoms = sum(atom_counts)
-    position_stop = position_start + total_atoms
-    positions = np.array([[float(x) for x in lines[i].split()[:3]]
-                          for i in range(position_start, position_stop)])
-
-    # Build a per-atom species list (e.g. ['Mo', 'Mo', 'S', 'S', 'S'])
-    species = [x for i, x in enumerate(elements)
-               for _ in range(atom_counts[i])]
-
-    # Read Selective Dynamics T/F flags if present
-    flags = None
-    if selective_dynamics:
-        flags = np.array([[x for x in lines[i].split()[3:6]]
-                          for i in range(position_start, position_stop)])
-
-    # Convert coordinates to both Direct and Cartesian representations
-    is_direct = lines[position_start - 1].strip().lower().startswith('d')
     if is_direct:
         positions_direct = positions % 1.0
-        positions_cartesian = direct_to_cartesian(lattice_matrix, positions_direct)
+        # A tiny negative value (-1e-17) wraps to exactly 1.0; the second % brings it back to 0
+        positions_cartesian = (positions_direct % 1.0) @ lattice_matrix
     else:
         positions_cartesian = positions * scale
-        positions_direct = cartesian_to_direct(lattice_matrix, positions_cartesian)
+        positions_direct = (positions_cartesian @ np.linalg.inv(lattice_matrix)) % 1.0
 
     return {"lattice_matrix":      lattice_matrix,
             "elements":            elements,
@@ -161,309 +116,151 @@ def read_POSCAR(filepath):
             "is_direct":           is_direct,
             "positions_cartesian": positions_cartesian,
             "positions_direct":    positions_direct,
-            "species":             species,
+            "species":             [e for e, n in zip(elements, atom_counts) for _ in range(n)],
             "selective_dynamics":  selective_dynamics,
-            "flags":               flags if selective_dynamics else None}
+            "flags":               flags}
 
 
 def read_POTCAR(filepath):
-    """Read element symbols from a POTCAR file's TITEL lines.
-
-    Parameters
-    ----------
-    filepath : str
-        Path to the POTCAR file.
-
-    Returns
-    -------
-    elements : list[str] or None
-        Element symbols in POTCAR order (PAW suffixes stripped), or None
-        if the POTCAR file does not exist.
-    """
+    """Return the element symbols from the TITEL lines, or None if there is no POTCAR."""
     if not os.path.exists(filepath):
-        elements = None
-        return elements
+        return None
 
     with open(filepath, 'r') as f:
         names = [line.split()[3] for line in f if line.strip().startswith('TITEL')]
-    elements = [name.split('/')[0].split('_')[0] for name in names]
-    return elements
+    return [name.split('/')[0].split('_')[0] for name in names]
 
 
-def direct_to_cartesian(lattice_matrix, positions_direct):
-    """Convert fractional (Direct) coordinates to Cartesian coordinates.
+def mapping_elements(poscar, sort_elements=None):
+    """Return a copy of poscar with the atoms grouped by element.
 
-    Uses the relation:  r_cart = r_direct @ lattice_matrix
-
-    Parameters
-    ----------
-    lattice_matrix    : np.ndarray, shape (3, 3) — row vectors of the lattice in Å
-    positions_direct  : np.ndarray, shape (N, 3) — fractional coordinates
-
-    Returns
-    -------
-    positions_cartesian : np.ndarray, shape (N, 3) — Cartesian coordinates in Å
+    The order is sort_elements if given; otherwise it is asked for when an
+    element block is repeated (e.g. Mo S Mo).
     """
-
-    positions = positions_direct % 1.0
-    positions_cartesian = positions @ lattice_matrix
-
-    return positions_cartesian
-
-
-def cartesian_to_direct(lattice_matrix, positions_cartesian):
-    """Convert Cartesian coordinates to fractional (Direct) coordinates.
-
-    Uses the relation:  r_direct = r_cart @ lattice_matrix⁻¹
-
-    Parameters
-    ----------
-    lattice_matrix      : np.ndarray, shape (3, 3) — row vectors of the lattice in Å
-    positions_cartesian : np.ndarray, shape (N, 3) — Cartesian coordinates in Å
-
-    Returns
-    -------
-    positions_direct : np.ndarray, shape (N, 3) — fractional coordinates in [0, 1)
-    """
-
-    positions_direct = (positions_cartesian @ np.linalg.inv(lattice_matrix)) % 1.0
-
-    return positions_direct
-
-
-def check_elements(elements):
-    """Check for duplicate element symbols and prompt the user for a canonical order.
-
-    If duplicate symbols are found (e.g. ['Mo', 'S', 'Mo']), the user is asked
-    to specify the desired ordering of the unique species. An empty input accepts
-    the default order (first-occurrence order).
-
-    Parameters
-    ----------
-    elements : list[str] — element symbols as parsed from the POSCAR
-
-    Returns
-    -------
-    list[str] or None
-        The user-specified element order if duplicates were found, else None.
-    """
-
-    unique_elements = list(dict.fromkeys(elements))
-
-    if len(elements) != len(unique_elements):
+    unique_elements = list(dict.fromkeys(poscar["elements"]))
+    if sort_elements is None and len(unique_elements) != len(poscar["elements"]):
         print("\nFound duplicated elements in POSCAR!")
         print("Unique elements: [" + " ".join(unique_elements) + "]")
         while True:
             sort_elements = input("Enter the desired element order (separate by space): ").split()
-            if len(sort_elements) == 0:
+            if not sort_elements:
                 print("WARNING! Empty input — using default unique element order.")
-                return unique_elements.copy()
-            if (len(sort_elements) == len(unique_elements) and
-                    set(sort_elements) == set(unique_elements)):
-                return sort_elements
+                break
+            if sorted(sort_elements) == sorted(unique_elements):
+                break
             print("ERROR! The species do not match the unique elements. Try again.")
-    else:
-        return None
+
+    elements = sort_elements or unique_elements
+    order = [i for e in elements for i, s in enumerate(poscar["species"]) if s == e]
+    species = [poscar["species"][i] for i in order]
+    return {**poscar,
+            "elements":            elements,
+            "atom_counts":         [species.count(e) for e in elements],
+            "positions_cartesian": poscar["positions_cartesian"][order],
+            "positions_direct":    poscar["positions_direct"][order],
+            "species":             species,
+            "flags":               poscar["flags"][order] if poscar["selective_dynamics"] else None}
 
 
-def mapping_elements(elements, atom_counts, positions_cartesian, positions_direct,
-                     species, selective_dynamics, flags, sort_elements=None):
-    """Re-order atoms so that each element block is contiguous and sorted canonically.
+def write_POSCAR(filepath, poscar, direct=True):
+    """Write a VASP5 POSCAR with an atom label (e.g. Mo01) after each position."""
+    digits = len(str(max(poscar["atom_counts"]))) + 1
+    labels = [f"{e}{i:0{digits}d}" for e, n in zip(poscar["elements"], poscar["atom_counts"])
+              for i in range(1, n + 1)]
+    positions = poscar["positions_direct"] if direct else poscar["positions_cartesian"]
 
-    Groups atomic positions by element symbol, resolves any duplicate element
-    entries via check_elements(), and returns arrays sorted according to the
-    specified (or user-supplied) element order. This is required because some
-    POSCARs interleave atoms of the same species across multiple blocks.
+    with open(filepath, 'w') as o:
+        o.write("Generated by vaspUnitcell.py\n")
+        o.write(f"   {1.0:.14f}\n")
+        for vector in poscar["lattice_matrix"]:
+            o.write("   " + "  ".join(f"{x:20.16f}" for x in vector) + "\n")
+        o.write("   " + "    ".join(poscar["elements"]) + " \n")
+        o.write("     " + "    ".join(map(str, poscar["atom_counts"])) + "\n")
+        if poscar["selective_dynamics"]:
+            o.write("Selective dynamics\n")
+        o.write("Direct\n" if direct else "Cartesian\n")
+        for i, (position, label) in enumerate(zip(positions, labels)):
+            o.write("".join(f"{x:20.16f}" for x in position))
+            if poscar["selective_dynamics"]:
+                o.write("".join(f"   {flag}" for flag in poscar["flags"][i]))
+            o.write(f"   {label:>6s}\n")
 
-    Parameters
-    ----------
-    elements            : list[str]            — element symbols from POSCAR
-    atom_counts         : list[int]            — atoms per element block
-    positions_cartesian : np.ndarray (N, 3)    — Cartesian coordinates in Å
-    positions_direct    : np.ndarray (N, 3)    — fractional coordinates
-    species             : list[str]            — per-atom element labels
-    selective_dynamics  : bool                 — whether Selective Dynamics is used
-    flags               : np.ndarray or None   — per-atom T/F flags
-    sort_elements       : list[str] or None    — explicit element order (optional)
 
-    Returns
-    -------
-    dict with keys:
-        elements            : list[str]
-        atom_counts         : list[int]
-        positions_cartesian : np.ndarray (N, 3)
-        positions_direct    : np.ndarray (N, 3)
-        species             : list[str]
-        flags               : np.ndarray or None
+def order_vectors(transform, lattice_matrix):
+    """Return transform with its rows in the best slots, for a right-handed cell.
+
+    A row that is equal (±) to an input vector goes back to the slot of that vector,
+    so the vacuum axis of a 2D cell is kept. The other rows fill the empty slots.
     """
-
-    new_elements = elements.copy()
-    new_atom_counts = atom_counts.copy()
-    new_positions_cartesian = positions_cartesian.copy()
-    new_positions_direct = positions_direct.copy()
-    new_species = species.copy()
-    new_flags = flags.copy() if selective_dynamics else None
-
-    # Group positions and flags by element symbol
-    elements_positions_cartesian = {}
-    elements_positions_direct = {}
-    elements_species = {}
-    elements_flags = {} if selective_dynamics else None
-    for idx in range(len(new_species)):
-        element = new_species[idx]
-        elements_positions_cartesian.setdefault(element, []).append(
-            new_positions_cartesian[idx])
-        elements_positions_direct.setdefault(element, []).append(
-            new_positions_direct[idx])
-        elements_species.setdefault(element, []).append(new_species[idx])
-        if selective_dynamics and new_flags is not None:
-            elements_flags.setdefault(element, []).append(new_flags[idx])
-
-    # Resolve canonical element order (prompts user if duplicates exist)
-    if sort_elements is None:
-        sort_elements = check_elements(elements)
-
-    # Rebuild arrays in the resolved order
-    if sort_elements is not None:
-        sort_positions_cartesian = []
-        sort_positions_direct = []
-        sort_species = []
-        sort_flags = [] if selective_dynamics else None
-        sort_atom_counts = []
-        for element in sort_elements:
-            sort_positions_cartesian.extend(elements_positions_cartesian[element])
-            sort_positions_direct.extend(elements_positions_direct[element])
-            sort_species.extend(elements_species[element])
-            if selective_dynamics:
-                sort_flags.extend(elements_flags[element])
-            sort_atom_counts.append(len(elements_positions_direct[element]))
-
-        new_positions_cartesian = np.array(sort_positions_cartesian, dtype=float)
-        new_positions_direct = np.array(sort_positions_direct, dtype=float)
-        new_species = list(sort_species)
-        if selective_dynamics:
-            new_flags = np.array(sort_flags)
-        new_atom_counts = sort_atom_counts
-        new_elements = sort_elements
-
-    return {"elements":           new_elements,
-            "atom_counts":        new_atom_counts,
-            "positions_cartesian": new_positions_cartesian,
-            "positions_direct":   new_positions_direct,
-            "species":            new_species,
-            "flags":              new_flags if selective_dynamics else None}
-
-
-def exact_transform(lattice_matrix, target_lattice, ratio):
-    """Express a target lattice as M @ lattice_matrix with M snapped to exact fractions.
-
-    A target vector parallel to an input vector is put back in that slot
-    (keeps the vacuum axis of a 2D cell), and the cell is kept right-handed.
-
-    Parameters
-    ----------
-    lattice_matrix : np.ndarray (3, 3) — input lattice vectors in Å (rows)
-    target_lattice : np.ndarray (3, 3) — target lattice vectors in the input frame (rows)
-    ratio          : float             — expected |det M| (target atoms / input atoms)
-
-    Returns
-    -------
-    transform : np.ndarray (3, 3) — M, target = M @ lattice_matrix
-    """
-
-    raw_transform = target_lattice @ np.linalg.inv(lattice_matrix)
-    transform = np.array([[float(Fraction(x).limit_denominator(12)) for x in row]
-                          for row in raw_transform])
-    if (np.abs(transform - raw_transform).max() > 1e-3 or
-            not np.isclose(abs(np.linalg.det(transform)), ratio)):
-        print("ERROR! Cannot build an exact transformation to the unit cell. "
-              "Check SYMPREC or the input structure.")
-        exit(1)
-
-    # Put target vectors parallel to an input vector back in the same slot
-    order, fixed = [None] * 3, []
-    for i, row in enumerate(transform):
+    slots, rest = [None] * 3, []
+    for row in transform:
         k = np.flatnonzero(row)
-        if len(k) == 1 and abs(row[k[0]]) == 1 and order[k[0]] is None:
-            order[k[0]] = i
-            fixed.append(k[0])
-            transform[i] *= row[k[0]]
-    rest = [i for i in range(3) if i not in order]
-    for slot in range(3):
-        if order[slot] is None:
-            order[slot] = rest.pop(0)
-    transform = transform[order]
-
-    # Keep a right-handed cell
-    if np.linalg.det(transform @ lattice_matrix) < 0:
-        free = [slot for slot in range(3) if slot not in fixed]
-        if len(free) >= 2:
-            transform[[free[0], free[1]]] = transform[[free[1], free[0]]]
+        if len(k) == 1 and abs(row[k[0]]) == 1 and slots[k[0]] is None:
+            slots[k[0]] = row * row[k[0]]
         else:
-            transform *= -1
+            rest.append(row)
+    free = [i for i in range(3) if slots[i] is None]
+    for i, row in zip(free, rest):
+        slots[i] = row
+    transform = np.array(slots)
 
+    if np.linalg.det(transform @ lattice_matrix) < 0:
+        if len(free) >= 2:
+            transform[free[:2]] = transform[free[1::-1]]
+        else:
+            transform = -transform
     return transform
 
 
-def find_unitcell(lattice_matrix, positions_direct, species, symprec=1e-5):
-    """Find the exact transformations to the primitive and conventional cells.
+def find_unitcell(poscar, symprec=1e-5):
+    """Find the primitive and conventional cells with spglib.
 
-    The primitive cell is the spglib standard primitive cell. The conventional
-    cell is the spglib standard conventional cell, except for hexagonal and
-    trigonal lattices, whose hexagonal cell is made rectangular (a, a + 2b, c).
-    Both are rotated back to the input frame and passed to exact_transform().
-    The input metric tensor G = L @ L.T is symmetrized over the point group
-    (operations of the standard setting from the spglib database, written in
-    the input basis), which removes a small lattice distortion of the input.
-
-    Parameters
-    ----------
-    lattice_matrix   : np.ndarray (3, 3) — input lattice vectors in Å (rows)
-    positions_direct : np.ndarray (N, 3) — input fractional coordinates
-    species          : list[str]         — per-atom element symbols
-    symprec          : float             — spglib symmetry tolerance in Å
-
-    Returns
-    -------
-    dict with keys:
-        primitive     : np.ndarray (3, 3) — M, primitive = M @ lattice_matrix
-        conventional  : np.ndarray (3, 3) — M, conventional = M @ lattice_matrix
-        metric        : np.ndarray (3, 3) — symmetrized metric tensor of the input lattice (Å^2)
-        mapping       : np.ndarray (N,)   — primitive-atom index of each input atom
-        international : str               — space-group symbol
-        number        : int               — space-group number
+    Primitive: the spglib standard primitive cell. Conventional: the spglib standard
+    cell, made rectangular (a, a + 2b, c) for hexagonal and trigonal lattices.
+    Both are returned as exact matrices M, with new lattice = M @ input lattice.
+    The metric tensor G = L @ L.T is averaged over the point group, which removes a
+    small distortion of the input lattice.
     """
-
-    numbers = [_ELEMENT_SYMBOLS.index(s) + 1 for s in species]
-    cell = (lattice_matrix, positions_direct, numbers)
+    lattice_matrix = poscar["lattice_matrix"]
+    cell = (lattice_matrix, poscar["positions_direct"],
+            [poscar["elements"].index(e) + 1 for e in poscar["species"]])
     dataset = spglib.get_symmetry_dataset(cell, symprec=symprec)
     primitive = spglib.standardize_cell(cell, to_primitive=True, no_idealize=False, symprec=symprec)
     if dataset is None or primitive is None:
         print(f"ERROR! spglib could not find the symmetry (SYMPREC = {symprec}).")
         exit(1)
-    get = lambda key: getattr(dataset, key) if hasattr(dataset, key) else dataset[key]
 
-    # Standard cells (rotated, idealized) -> input frame; hexagonal -> rectangular
-    rotation = get("std_rotation_matrix")
-    conventional_lattice = np.array(get("std_lattice"))
+    def get(key):
+        # Older spglib returns a dictionary
+        return getattr(dataset, key) if hasattr(dataset, key) else dataset[key]
 
-    # Symmetrized metric: point operations W of the standard setting, written in the
-    # input basis as S^T W S^-T with standard = S @ lattice_matrix (S exact fractions)
-    standard = np.array([[float(Fraction(x).limit_denominator(12)) for x in row]
-                         for row in conventional_lattice @ rotation @ np.linalg.inv(lattice_matrix)])
+    # The input and the standard cell in whole numbers of primitive vectors
+    # (std_rotation_matrix turns the spglib cells back to the input frame)
+    to_primitive = np.linalg.inv(primitive[0] @ get("std_rotation_matrix"))
+    raw_input = lattice_matrix @ to_primitive
+    raw_standard = get("std_lattice") @ get("std_rotation_matrix") @ to_primitive
+    cells, standard = np.rint(raw_input), np.rint(raw_standard)
+    replicas = round(abs(np.linalg.det(cells)))
+    if (max(np.abs(cells - raw_input).max(), np.abs(standard - raw_standard).max()) > 1e-3
+            or replicas * len(primitive[2]) != poscar["total_atoms"]):
+        print("ERROR! Cannot build an exact transformation to the unit cell. "
+              "Check SYMPREC or the input structure.")
+        exit(1)
+    # Exact matrices in the input basis: whole numbers / replicas
+    inverse = np.rint(np.linalg.inv(cells) * replicas)
+    standard = standard @ inverse
+
+    # Point operations W of the standard cell, written in the input basis
+    basis = standard.T / replicas
     operations = np.unique(spglib.get_symmetry_from_database(get("hall_number"))["rotations"], axis=0)
+    operations = [basis @ w @ np.linalg.inv(basis) for w in operations]
     metric = lattice_matrix @ lattice_matrix.T
-    metric = sum(w.T @ metric @ w for w in
-                 (standard.T @ op @ np.linalg.inv(standard.T) for op in operations)) / len(operations)
-    n_conventional = len(get("std_types"))
-    if 143 <= get("number") <= 194:
-        conventional_lattice = np.array([[1, 0, 0], [1, 2, 0], [0, 0, 1]]) @ conventional_lattice
-        n_conventional *= 2
+    metric = sum(w.T @ metric @ w for w in operations) / len(operations)
 
-    return {"primitive":     exact_transform(lattice_matrix, primitive[0] @ rotation,
-                                             len(primitive[2]) / len(species)),
-            "conventional":  exact_transform(lattice_matrix, conventional_lattice @ rotation,
-                                             n_conventional / len(species)),
+    if 143 <= get("number") <= 194:
+        standard = np.array([[1, 0, 0], [1, 2, 0], [0, 0, 1]]) @ standard
+    return {"primitive":     order_vectors(inverse / replicas, lattice_matrix),
+            "conventional":  order_vectors(standard / replicas, lattice_matrix),
             "metric":        metric,
             "mapping":       np.array(get("mapping_to_primitive")),
             "international": get("international"),
@@ -471,244 +268,90 @@ def find_unitcell(lattice_matrix, positions_direct, species, symprec=1e-5):
 
 
 def build_lattice(metric, transform):
-    """Build the new lattice with a along x and b in the xy plane.
+    """Return the new lattice M @ L with a along x and b in the xy plane.
 
-    The new metric tensor is M @ G @ M.T, with the exact M and the symmetrized
-    input metric G from find_unitcell(). Its Cholesky decomposition gives the
-    lower-triangular lattice (a along x, b in the xy plane; the same rotation
-    as a QR decomposition, but zeros in G stay exact). Components below
-    1e-10 Å are set to zero.
-
-    Parameters
-    ----------
-    metric    : np.ndarray (3, 3) — symmetrized metric tensor of the input lattice (Å^2)
-    transform : np.ndarray (3, 3) — M, new = M @ lattice_matrix
-
-    Returns
-    -------
-    new_lattice : np.ndarray (3, 3) — new lattice vectors in Å (rows)
+    It is the Cholesky factor of the new metric tensor M @ G @ M.T, so zeros stay
+    exact. Components below 1e-10 Å are set to zero.
     """
-
     new_lattice = np.linalg.cholesky(transform @ metric @ transform.T)
     new_lattice[np.abs(new_lattice) < 1e-10] = 0.0
-    new_lattice += 0.0
-
     return new_lattice
 
 
-def reduce_atoms(mapping, unitcell, new_lattice, selective_dynamics):
-    """Keep one input atom per primitive atom and express it in the primitive cell.
+def reduce_atoms(poscar, unitcell):
+    """Keep the first atom of each group of translation-equivalent atoms.
 
-    The first atom (in input order) of each group of translation-equivalent
-    atoms is kept with its input position, transformed by the integer matrix
-    M^-1. Fractional coordinates within 1e-10 of 0 or 1 are set to zero.
-
-    Parameters
-    ----------
-    mapping            : dict              — output of mapping_elements()
-    unitcell           : dict              — output of find_unitcell()
-    new_lattice        : np.ndarray (3, 3) — primitive lattice vectors in Å (rows)
-    selective_dynamics : bool              — whether Selective Dynamics is used
-
-    Returns
-    -------
-    dict with keys:
-        elements            : list[str]
-        atom_counts         : list[int]
-        positions_cartesian : np.ndarray (n, 3)
-        positions_direct    : np.ndarray (n, 3)
-        species             : list[str]
-        flags               : np.ndarray or None
+    Returns the input index and the new fractional position of each atom.
     """
-
-    inverse = np.rint(np.linalg.inv(unitcell["primitive"]))
-    positions_direct = (mapping["positions_direct"] @ inverse) % 1.0
-    positions_direct[(positions_direct < 1e-10) | (positions_direct > 1.0 - 1e-10)] = 0.0
-    positions_direct += 0.0
-    keep = [np.flatnonzero(unitcell["mapping"] == i)[0]
-            for i in dict.fromkeys(unitcell["mapping"])]
-    keep.sort()
-
-    flags = None
-    if selective_dynamics:
-        for i in dict.fromkeys(unitcell["mapping"]):
-            group = mapping["flags"][unitcell["mapping"] == i]
-            if not (group == group[0]).all():
+    groups = [np.flatnonzero(unitcell["mapping"] == i) for i in dict.fromkeys(unitcell["mapping"])]
+    if poscar["selective_dynamics"]:
+        for group in groups:
+            if (poscar["flags"][group] != poscar["flags"][group[0]]).any():
                 print(f"WARNING! Equivalent atoms have different Selective Dynamics flags; "
-                      f"those of atom No. {np.flatnonzero(unitcell['mapping'] == i)[0] + 1} are kept.")
-        flags = mapping["flags"][keep]
-
-    species = [mapping["species"][i] for i in keep]
-    elements = [e for e in mapping["elements"] if e in species]
-    atom_counts = [species.count(e) for e in elements]
-    positions_direct = positions_direct[keep]
-    positions_cartesian = positions_direct @ new_lattice
-
-    return {"elements":            elements,
-            "atom_counts":         atom_counts,
-            "positions_cartesian": positions_cartesian,
-            "positions_direct":    positions_direct,
-            "species":             species,
-            "flags":               flags}
+                      f"those of atom No. {group[0] + 1} are kept.")
+    atoms = sorted(group[0] for group in groups)
+    return atoms, poscar["positions_direct"][atoms] @ np.rint(np.linalg.inv(unitcell["primitive"]))
 
 
-def expand_atoms(mapping, unitcell, new_lattice, selective_dynamics):
-    """Replicate the primitive input atoms into the conventional cell.
+def expand_atoms(poscar, unitcell):
+    """Repeat every atom over the primitive cells inside the conventional cell.
 
-    Every input atom is repeated over the lattice translations inside the
-    conventional cell (integer M, as in vaspSupercell.py) and transformed by
-    M^-1. Fractional coordinates within 1e-10 of 0 or 1 are set to zero.
-
-    Parameters
-    ----------
-    mapping            : dict              — output of mapping_elements()
-    unitcell           : dict              — output of find_unitcell()
-    new_lattice        : np.ndarray (3, 3) — conventional lattice vectors in Å (rows)
-    selective_dynamics : bool              — whether Selective Dynamics is used
-
-    Returns
-    -------
-    dict with keys:
-        elements            : list[str]
-        atom_counts         : list[int]
-        positions_cartesian : np.ndarray (n, 3)
-        positions_direct    : np.ndarray (n, 3)
-        species             : list[str]
-        flags               : np.ndarray or None
+    Returns the input index and the new fractional position of each atom.
     """
-
     transform = np.rint(unitcell["conventional"]).astype(int)
-    replicas = int(round(abs(np.linalg.det(transform))))
+    replicas = round(abs(np.linalg.det(transform)))
+    corners = np.indices((2, 2, 2)).reshape(3, -1).T @ transform
+    low, high = corners.min(axis=0), corners.max(axis=0)
+    cells = np.indices(high - low + 1).reshape(3, -1).T + low
+    inside = cells @ np.rint(np.linalg.inv(transform) * replicas).astype(int)
+    cells = cells[np.all((inside >= 0) & (inside < replicas), axis=1)]
 
-    # Lattice translations inside the conventional cell (bounded by its 8 corners)
-    corners = np.array([[i, j, k] for i in range(2) for j in range(2) for k in range(2)]) @ transform
-    ranges = [range(lo, hi + 1) for lo, hi in zip(corners.min(axis=0), corners.max(axis=0))]
-    points = np.array([[i, j, k] for i in ranges[0] for j in ranges[1] for k in ranges[2]])
-    adj = np.rint(np.linalg.inv(transform) * replicas).astype(int)
-    frac_points = points @ adj
-    grid = points[np.all((frac_points >= 0) & (frac_points < replicas), axis=1)]
+    # A value just below 1 counts as 0, so Direct and Cartesian input give the same atom order
+    positions = poscar["positions_direct"] - np.floor(poscar["positions_direct"] + 1e-5)
+    positions = (positions[:, np.newaxis, :] + cells) @ np.linalg.inv(transform)
+    return np.repeat(np.arange(poscar["total_atoms"]), replicas), positions.reshape(-1, 3)
 
-    inverse = np.linalg.inv(transform)
-    positions_direct = ((mapping["positions_direct"][:, np.newaxis, :] + grid[np.newaxis, :, :])
-                        @ inverse).reshape(-1, 3) % 1.0
+
+def build_unitcell(poscar, unitcell, target):
+    """Return the structure in the target cell ("primitive" or "conventional")."""
+    lattice_matrix = build_lattice(unitcell["metric"], unitcell[target])
+    atoms, positions_direct = (expand_atoms if target == "conventional" else reduce_atoms)(poscar, unitcell)
+    positions_direct = positions_direct % 1.0
     positions_direct[(positions_direct < 1e-10) | (positions_direct > 1.0 - 1e-10)] = 0.0
-    positions_direct += 0.0
 
-    species = np.repeat(mapping["species"], len(grid)).tolist()
-    flags = None
-    if selective_dynamics:
-        flags = np.repeat(mapping["flags"], len(grid), axis=0)
-    elements = list(mapping["elements"])
-    atom_counts = [count * len(grid) for count in mapping["atom_counts"]]
-    positions_cartesian = positions_direct @ new_lattice
-
-    return {"elements":            elements,
-            "atom_counts":         atom_counts,
-            "positions_cartesian": positions_cartesian,
+    species = [poscar["species"][i] for i in atoms]
+    return {**poscar,
+            "lattice_matrix":      lattice_matrix,
+            "atom_counts":         [species.count(e) for e in poscar["elements"]],
+            "total_atoms":         len(species),
+            "positions_cartesian": positions_direct @ lattice_matrix,
             "positions_direct":    positions_direct,
             "species":             species,
-            "flags":               flags}
-
-
-def define_labels(elements, atom_counts):
-    """Generate per-atom labels used as comments in the POSCAR position block.
-
-    Labels take the form '<Symbol><index>' with the index zero-padded to the
-    width of the largest atom count plus one (e.g. 'Mo01', 'S003').
-
-    Parameters
-    ----------
-    elements    : list[str]  — element symbols in canonical order
-    atom_counts : list[int]  — number of atoms per element
-
-    Returns
-    -------
-    labels : list[str] — one label per atom in the same order as the position arrays
-    """
-
-    digits = len(str(max(atom_counts))) + 1
-    labels = [f"{symbol}{str(counter).zfill(digits)}"
-              for symbol, number in zip(elements, atom_counts)
-              for counter in range(1, number + 1)]
-
-    return labels
-
-
-def write_POSCAR(filepath, lattice_matrix, elements, atom_counts, positions_cartesian,
-                 positions_direct, selective_dynamics, flags, labels, direct=True):
-    """Write a VASP5-format POSCAR file with Direct coordinates.
-
-    The scale factor is always written as 1.0 because lattice vectors are
-    already stored in absolute Å units. Atom labels are appended as inline
-    comments after each position line for readability.
-
-    Parameters
-    ----------
-    filepath           : str
-    lattice_matrix     : np.ndarray (3, 3)  — lattice vectors in Å
-    elements           : list[str]          — element symbols in canonical order
-    atom_counts        : list[int]          — atoms per element
-    positions_cartesian: np.ndarray (N, 3)  — Cartesian coordinates in Å
-    positions_direct   : np.ndarray (N, 3)  — fractional coordinates
-    selective_dynamics : bool
-    flags              : np.ndarray or None  — per-atom T/F flags
-    labels             : list[str]          — per-atom comment labels
-    direct             : bool               — True for Direct coordinates, False for Cartesian
-    """
-
-    with open(filepath, 'w') as o:
-        o.write("Generated by vaspUnitcell.py\n")
-        o.write(f"   {1.0:.14f}\n")
-        for lattice in lattice_matrix:
-            o.write(f"   {lattice[0]:20.16f}  {lattice[1]:20.16f}  {lattice[2]:20.16f}\n")
-        o.write("   " + "    ".join(elements) + " \n")
-        o.write("     " + "    ".join(map(str, atom_counts)) + "\n")
-        if selective_dynamics:
-            o.write("Selective dynamics\n")
-        o.write("Direct\n" if direct else "Cartesian\n")
-        positions = positions_direct.copy() if direct else positions_cartesian.copy()
-        for i, position in enumerate(positions):
-            o.write(f"{position[0]:20.16f}{position[1]:20.16f}{position[2]:20.16f}")
-            if selective_dynamics:
-                o.write(f"   {flags[i, 0]:s}   {flags[i, 1]:s}   {flags[i, 2]:s}")
-            o.write(f"   {labels[i]:>6s}\n")
+            "flags":               poscar["flags"][atoms] if poscar["selective_dynamics"] else None}
 
 
 def main():
-    """Parses command-line arguments and writes the toggled unit-cell POSCAR.
-    """
+    """Detect the type of the input cell and write the other one."""
     if '-h' in argv or '--help' in argv or len(argv) != 3:
         usage()
 
-    unformat = read_POSCAR(argv[1])
-    mapping = mapping_elements(unformat["elements"], unformat["atom_counts"], unformat["positions_cartesian"],
-                               unformat["positions_direct"], unformat["species"], unformat["selective_dynamics"],
-                               unformat["flags"])
-    unitcell = find_unitcell(unformat["lattice_matrix"], mapping["positions_direct"], mapping["species"])
-    is_primitive = np.isclose(abs(np.linalg.det(unitcell["primitive"])), 1.0)
-    is_conventional = np.isclose(abs(np.linalg.det(unitcell["conventional"])), 1.0)
+    poscar = mapping_elements(read_POSCAR(argv[1]))
+    unitcell = find_unitcell(poscar)
+    is_primitive, is_conventional = [np.isclose(abs(np.linalg.det(unitcell[key])), 1.0)
+                                     for key in ("primitive", "conventional")]
     source = "primitive" if is_primitive else "conventional" if is_conventional else "non-primitive"
     target = "conventional" if is_primitive else "primitive"
-
-    new_lattice = build_lattice(unitcell["metric"], unitcell[target])
-    if is_primitive:
-        new = expand_atoms(mapping, unitcell, new_lattice, unformat["selective_dynamics"])
-    else:
-        new = reduce_atoms(mapping, unitcell, new_lattice, unformat["selective_dynamics"])
+    new = build_unitcell(poscar, unitcell, target)
 
     print(f"\nSpace group: {unitcell['international']} ({unitcell['number']})")
-    print(f"Detected {source} cell ({len(mapping['species'])} atoms) -> "
-          f"Converting to {target} cell ({len(new['species'])} atoms).\n")
+    print(f"Detected {source} cell ({poscar['total_atoms']} atoms) -> "
+          f"Converting to {target} cell ({new['total_atoms']} atoms).\n")
     if is_primitive and is_conventional:
         print("REMIND! The primitive and conventional cells are the same; "
               "the input is rewritten in the standard setting.")
-    if target == "conventional" and len(new["species"]) > 50:
-        print(f"WARNING! The conventional cell is large ({len(new['species'])} atoms > 50).")
-
-    labels = define_labels(new["elements"], new["atom_counts"])
-    write_POSCAR(argv[2], new_lattice, new["elements"], new["atom_counts"],
-                 new["positions_cartesian"], new["positions_direct"], unformat["selective_dynamics"],
-                 new["flags"], labels)
+    if target == "conventional" and new["total_atoms"] > 50:
+        print(f"WARNING! The conventional cell is large ({new['total_atoms']} atoms > 50).")
+    write_POSCAR(argv[2], new)
 
 
 if __name__ == "__main__":
