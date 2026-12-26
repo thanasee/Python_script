@@ -2,6 +2,7 @@
 
 from sys import argv, exit
 import os
+import re
 import readline
 import numpy as np
 
@@ -51,161 +52,11 @@ _ELEMENT_SYMBOLS = [
 ]
 
 
-def _looks_like_grid_header(line, expected_ngrid=None):
-    """Check whether a line is an 'NGXF NGYF NGZF' grid header.
+def read_POSCAR(filepath):
+    """Read a VASP4/5/6 POSCAR into a dictionary.
 
-    Parameters
-    ----------
-    line : str
-        Line to test.
-    expected_ngrid : tuple of int, optional
-        Grid dimensions the header must match.
-
-    Returns
-    -------
-    bool
-        True if the line holds three positive integers (matching
-        ``expected_ngrid`` when given).
-    """
-    tokens = line.split()
-    if len(tokens) != 3 or not all(t.isdigit() for t in tokens):
-        return False
-    dims = tuple(int(t) for t in tokens)
-    if any(d <= 0 for d in dims):
-        return False
-    if expected_ngrid is not None and dims != expected_ngrid:
-        return False
-    return True
-
-
-def _read_grid_block(lines, line_idx):
-    """Read one density grid block in Fortran (x-fastest) order.
-
-    Parameters
-    ----------
-    lines : list of str
-        File lines.
-    line_idx : int
-        Index of the 'NGXF NGYF NGZF' header line.
-
-    Returns
-    -------
-    ngrid : tuple of int
-        Grid dimensions (NGXF, NGYF, NGZF).
-    grid : ndarray, shape ngrid
-        Grid values as stored (rho * V_cell).
-    line_idx : int
-        Index of the first line after the block.
-    """
-    ngrid = tuple(int(x) for x in lines[line_idx].split()[:3])
-    n_values = ngrid[0] * ngrid[1] * ngrid[2]
-    line_idx += 1
-
-    values = []
-    while len(values) < n_values:
-        values.extend(float(x) for x in lines[line_idx].split())
-        line_idx += 1
-
-    if len(values) != n_values:
-        print(f"ERROR! Grid block declared {n_values} values "
-              f"(NGXF*NGYF*NGZF = {ngrid}) but {len(values)} were read.")
-        exit(1)
-
-    grid = np.array(values[:n_values]).reshape(ngrid, order='F')
-    return ngrid, grid, line_idx
-
-
-def _skip_augmentation(lines, line_idx, total_atoms):
-    """Skip a PAW 'augmentation occupancies' block, if present.
-
-    Parameters
-    ----------
-    lines : list of str
-        File lines.
-    line_idx : int
-        Index of the first line after a density grid.
-    total_atoms : int
-        Number of atoms (one augmentation sub-block per atom).
-
-    Returns
-    -------
-    int
-        Index of the first line after the block, or ``line_idx``
-        unchanged if no block is present.
-    """
-    peek = line_idx
-    while peek < len(lines) and lines[peek].strip() == '':
-        peek += 1
-    if peek >= len(lines) or not lines[peek].strip().lower().startswith('augmentation occupancies'):
-        return line_idx
-
-    line_idx = peek
-    for _ in range(total_atoms):
-        header = lines[line_idx].split()
-        n_values = int(header[-1])
-        line_idx += 1
-        count = 0
-        while count < n_values:
-            count += len(lines[line_idx].split())
-            line_idx += 1
-    return line_idx
-
-
-def _find_next_grid(lines, line_idx, ngrid):
-    """Find the next 'NGXF NGYF NGZF' grid header at or after line_idx.
-
-    A spin-polarized CHGCAR has a line of per-atom magnetic moments between
-    the first augmentation block and the second grid header; CHG and PARCHG
-    do not. Blank lines and lines holding only numbers are skipped; any other
-    text ends the search.
-
-    Parameters
-    ----------
-    lines : list of str
-        File lines.
-    line_idx : int
-        Index to start searching from.
-    ngrid : tuple of int
-        Grid dimensions the header must match.
-
-    Returns
-    -------
-    int or None
-        Index of the header line, or None if there is no further grid.
-    """
-    for peek in range(line_idx, len(lines)):
-        if _looks_like_grid_header(lines[peek], ngrid):
-            return peek
-        tokens = lines[peek].split()
-        try:
-            [float(t) for t in tokens]
-        except ValueError:
-            return None
-    return None
-
-
-def read_CHGCAR(filepath):
-    """Read a CHGCAR-format volumetric file (CHGCAR, CHG, PARCHG).
-
-    Supports VASP4/5/6 headers and one (ISPIN = 1) or two (ISPIN = 2)
-    density grids. Non-collinear files (mx/my/mz blocks) raise an error.
-
-    Parameters
-    ----------
-    filepath : str
-        Path to the CHGCAR-format file.
-
-    Returns
-    -------
-    dict
-        Keys: ``lattice_matrix`` (3x3, Å), ``elements``, ``atom_counts``,
-        ``total_atoms``, ``positions_direct`` (Nx3), ``ngrid``, ``ispin``,
-        ``density_tot``, ``density_mag`` (None unless ISPIN = 2).
-
-    Notes
-    -----
-    Grid values are returned as stored, rho(r) * V_cell (not divided by
-    the cell volume), so they can be written back with no renormalization.
+    Handles 1 or 3 scaling factors (negative = target volume), Selective Dynamics,
+    and Direct or Cartesian input. Lattice vectors are rows, in Å.
     """
     if not os.path.exists(filepath):
         print(f"ERROR!\nFile: {filepath} does not exist.")
@@ -214,820 +65,352 @@ def read_CHGCAR(filepath):
     with open(filepath, 'r') as f:
         lines = f.readlines()
 
-    # ---- structural header (same layout as POSCAR) ----
-    if len(lines[1].split()) == 1:
-        raw_scale = float(lines[1])
-        raw_lattice_matrix = np.array([[float(x) for x in line.split()]
-                                       for line in lines[2:5]])
-        if raw_scale < 0:
-            volume = np.abs(np.linalg.det(raw_lattice_matrix))
-            scale = np.cbrt(np.abs(raw_scale) / volume)
-        elif raw_scale == 0:
-            print("ERROR! The scaling factor must be not zero.")
+    try:
+        # Scaling factor: 1 value, or 3 values for the x, y, z components
+        scale = np.array(lines[1].split(), dtype=float)
+        if len(scale) not in (1, 3) or not scale.all():
+            print("ERROR! The scaling factor must be 1 or 3 non-zero numbers.")
             exit(1)
+        lattice_matrix = np.array([line.split()[:3] for line in lines[2:5]], dtype=float)
+        if len(scale) == 1 and scale[0] < 0:
+            scale = np.cbrt(-scale / np.abs(np.linalg.det(lattice_matrix)))
+        lattice_matrix = lattice_matrix * scale
+
+        if lines[5].split()[0].isdecimal():
+            # VASP4 has no element line: use POTCAR, or ask
+            atom_counts = [int(x) for x in lines[5].split()]
+            start = 6
+            elements = read_POTCAR(os.path.join(os.path.dirname(os.path.abspath(filepath)), "POTCAR"))
+            if elements is None or len(elements) != len(atom_counts):
+                elements = [None] * len(atom_counts)
+                while None in elements:
+                    missing = [i for i, e in enumerate(elements) if e is None]
+                    names = input(f"Enter the name of species No. {missing[0] + 1:>3}: ").split()
+                    for name, idx in zip(names, missing):
+                        if name in _ELEMENT_SYMBOLS:
+                            elements[idx] = name
+                        else:
+                            print("ERROR! The name of species must be a valid element symbol.")
         else:
-            scale = raw_scale
-        lattice_matrix = raw_lattice_matrix * scale
-    elif len(lines[1].split()) == 3:
-        scale = np.array(list(map(float, lines[1].split())))
-        lattice_matrix = np.array([[float(x) * scale[i] for i, x in enumerate(line.split())]
-                                   for line in lines[2:5]])
-    else:
-        print("ERROR! The scaling factor must be 1 or 3 components.")
+            # Strip POTCAR suffixes such as '_pv' or '/hash'
+            elements = [name.split('/')[0].split('_')[0] for name in lines[5].split()]
+            atom_counts = [int(x) for x in lines[6].split()]
+            start = 7
+        if len(elements) != len(atom_counts):
+            raise ValueError
+        total_atoms = sum(atom_counts)
+
+        # As in VASP, only the first letter counts: S = Selective dynamics, C or K = Cartesian
+        selective_dynamics = lines[start].strip().lower().startswith('s')
+        start += selective_dynamics
+        is_direct = not lines[start].strip().lower().startswith(('c', 'k'))
+        rows = [lines[start + 1 + i].split() for i in range(total_atoms)]
+        positions = np.array([row[:3] for row in rows], dtype=float).reshape(total_atoms, 3)
+        flags = np.array([row[3:6] for row in rows]).reshape(total_atoms, 3) if selective_dynamics else None
+    except (IndexError, ValueError):
+        print(f"ERROR!\nFile: {filepath} is incomplete or not in POSCAR format.")
         exit(1)
 
-    # Detect VASP4 vs VASP5 format by checking whether line 6 starts with a number.
-    # VASP4 has no element-symbol line, so the user is prompted for species names.
-    is_number = lines[5].split()[0].isdecimal()
-    if is_number:
-        # VASP4 format: no element line -> try POTCAR, else prompt user
-        atom_counts = [int(x) for x in lines[5].split()]
-        potcar_path = os.path.join(os.path.dirname(os.path.abspath(filepath)), "POTCAR")
-        elements = read_POTCAR(potcar_path)
-        if elements is None or len(elements) != len(atom_counts):
-            elements = [None] * len(atom_counts)
-            while None in elements:
-                missing = [i for i, e in enumerate(elements) if e is None]
-                names = input(f"Enter the name of species No. {missing[0] + 1:>3}: ").strip().split()
-                for name, idx in zip(names, missing):
-                    if name in _ELEMENT_SYMBOLS:
-                        elements[idx] = name
-                    else:
-                        print("ERROR! The name of species must be a valid element symbol.")
-        selective_dynamics = lines[6].lower().startswith('s')
-        position_start = 8 if selective_dynamics else 7
+    if is_direct:
+        positions_direct = positions % 1.0
+        # A tiny negative value (-1e-17) wraps to exactly 1.0; the second % brings it back to 0
+        positions_cartesian = (positions_direct % 1.0) @ lattice_matrix
     else:
-        # VASP5 format: element symbols present.
-        # Strip potential PAW/GGA suffixes such as '_pv' or '/GGA'.
-        names = lines[5].split()
-        elements = [name.split('/')[0].split('_')[0] for name in names]
-        atom_counts = [int(x) for x in lines[6].split()]
-        selective_dynamics = lines[7].lower().startswith('s')
-        position_start = 9 if selective_dynamics else 8
+        positions_cartesian = positions * scale
+        positions_direct = (positions_cartesian @ np.linalg.inv(lattice_matrix)) % 1.0
 
-    total_atoms = sum(atom_counts)
-    position_stop = position_start + total_atoms
-    positions = np.array([[float(x) for x in lines[i].split()[:3]]
-                          for i in range(position_start, position_stop)])
-    # CHGCAR atomic positions are always Direct (fractional) coordinates.
-    positions_direct = positions % 1.0
-
-    # ---- volumetric grid(s) ----
-    line_idx = position_stop
-    while lines[line_idx].strip() == '':
-        line_idx += 1
-
-    ngrid, density_tot, line_idx = _read_grid_block(lines, line_idx)
-    line_idx = _skip_augmentation(lines, line_idx, total_atoms)
-
-    ispin = 1
-    density_mag = None
-    peek = _find_next_grid(lines, line_idx, ngrid)
-    if peek is not None:
-        ispin = 2
-        _, density_mag, line_idx = _read_grid_block(lines, peek)
-        line_idx = _skip_augmentation(lines, line_idx, total_atoms)
-
-        # A third density block would mean a non-collinear (LSORBIT) CHGCAR.
-        if _find_next_grid(lines, line_idx, ngrid) is not None:
-            print("ERROR! This CHGCAR appears to carry more than 2 density "
-                  "blocks (mx/my/mz), suggesting a non-collinear "
-                  "(LSORBIT/LNONCOLLINEAR) calculation, which is not "
-                  "currently supported.")
-            exit(1)
-
-    return {"lattice_matrix":    lattice_matrix,
-            "elements":          elements,
-            "atom_counts":       atom_counts,
-            "total_atoms":       total_atoms,
-            "positions_direct":  positions_direct,
-            "ngrid":             ngrid,
-            "ispin":             ispin,
-            "density_tot":       density_tot,
-            "density_mag":       density_mag}
+    return {"lattice_matrix":      lattice_matrix,
+            "elements":            elements,
+            "atom_counts":         atom_counts,
+            "total_atoms":         total_atoms,
+            "is_direct":           is_direct,
+            "positions_cartesian": positions_cartesian,
+            "positions_direct":    positions_direct,
+            "species":             [e for e, n in zip(elements, atom_counts) for _ in range(n)],
+            "selective_dynamics":  selective_dynamics,
+            "flags":               flags}
 
 
 def read_POTCAR(filepath):
-    """Read element symbols from a POTCAR file's TITEL lines.
-
-    Parameters
-    ----------
-    filepath : str
-        Path to the POTCAR file.
-
-    Returns
-    -------
-    elements : list of str or None
-        Element symbols in POTCAR order (PAW suffixes stripped), or None
-        if the file does not exist.
-    """
+    """Return the element symbols from the TITEL lines, or None if there is no POTCAR."""
     if not os.path.exists(filepath):
-        elements = None
-        return elements
+        return None
 
     with open(filepath, 'r') as f:
         names = [line.split()[3] for line in f if line.strip().startswith('TITEL')]
-    elements = [name.split('/')[0].split('_')[0] for name in names]
-    return elements
+    return [name.split('/')[0].split('_')[0] for name in names]
 
 
-def write_CHGCAR(filepath, lattice_matrix, elements, atom_counts,
-                 positions_direct, ngrid, density_tot, density_mag=None):
-    """Write a CHGCAR-format file with one or two density grids.
+def read_CHGCAR(filepath):
+    """Return the header of a CHGCAR, CHG or PARCHG as read_POSCAR does, plus its density grids.
 
-    Parameters
-    ----------
-    filepath : str
-        Output path.
-    lattice_matrix : ndarray, shape (3, 3)
-        Lattice vectors as rows (Å).
-    elements : list of str
-        Element symbols.
-    atom_counts : list of int
-        Number of atoms per element.
-    positions_direct : ndarray, shape (N, 3)
-        Fractional atomic positions.
-    ngrid : tuple of int
-        Grid dimensions (NGXF, NGYF, NGZF).
-    density_tot : ndarray
-        Total density grid (rho * V_cell).
-    density_mag : ndarray, optional
-        Magnetization grid (rho * V_cell), written as a second block.
-
-    Notes
-    -----
-    Values are written in x-fastest order. No PAW augmentation block is
-    written, so the file is valid for visualization (e.g. VESTA) but not
-    for restarting VASP.
+    grids holds the total density, and the magnetization if ISPIN = 2, as written by VASP
+    (density x cell volume); density is the total density in e/Å^3.
     """
+    chgcar = read_POSCAR(filepath)
+    with open(filepath, 'r') as f:
+        text = f.read()
+
+    # A blank line and the grid size open the first grid; the same size opens the next ones
+    size = re.search(r'\n\s*\n *(\d+ +\d+ +\d+) *\n', text)
+    if not size:
+        print(f"ERROR!\nNo density grid found in {filepath}.")
+        exit(1)
+    ngrid = tuple(int(n) for n in size[1].split())
+    n_values = np.prod(ngrid)
+    blocks = re.split(rf'\n *{size[1]} *\n', text[size.start():])[1:]
+    if len(blocks) > 2:
+        print("ERROR! This CHGCAR appears to carry more than 2 density "
+              "blocks (mx/my/mz), suggesting a non-collinear "
+              "(LSORBIT/LNONCOLLINEAR) calculation, which is not "
+              "currently supported.")
+        exit(1)
+
+    grids = []
+    for block in blocks:
+        # PAW occupancies follow the grid in a CHGCAR; without them, only magnetic moments can follow
+        values = block.split('augmentation')[0].split()
+        if not 0 <= len(values) - n_values <= 3 * chgcar["total_atoms"]:
+            print(f"ERROR! Grid block declared {n_values} values "
+                  f"(NGXF*NGYF*NGZF = {ngrid}) but {len(values)} were read.")
+            exit(1)
+        try:
+            grids.append(np.array(values[:n_values], dtype=float).reshape(ngrid, order='F'))
+        except ValueError as err:
+            print(f"ERROR!\n{filepath} cannot be read ({err}).")
+            exit(1)
+    return {**chgcar, "ngrid": ngrid, "grids": grids,
+            "density": grids[0] / np.abs(np.linalg.det(chgcar["lattice_matrix"]))}
+
+
+def write_CHGCAR(filepath, chgcar, *grids):
+    """Write the structure and one or two grids, without PAW occupancies: for VESTA, not for restarting VASP."""
     with open(filepath, 'w') as o:
         o.write("Generated by vaspCharge.py\n")
         o.write(f"   {1.0:.8f}\n")
-        for row in lattice_matrix:
-            o.write(f"    {row[0]:>13.8f}{row[1]:>13.8f}{row[2]:>13.8f}\n")
-        o.write("   " + "  ".join(elements) + "\n")
-        o.write("   " + "  ".join(str(c) for c in atom_counts) + "\n")
+        for row in chgcar["lattice_matrix"]:
+            o.write("    " + "".join(f"{x:>13.8f}" for x in row) + "\n")
+        o.write("   " + "  ".join(chgcar["elements"]) + "\n")
+        o.write("   " + "  ".join(str(count) for count in chgcar["atom_counts"]) + "\n")
         o.write("Direct\n")
-        for pos in positions_direct:
-            o.write(f"  {pos[0]:>10.6f}{pos[1]:>10.6f}{pos[2]:>10.6f}\n")
-        o.write("\n")
-
-        def _write_grid(grid):
-            o.write(f"{ngrid[0]:>5}{ngrid[1]:>5}{ngrid[2]:>5}\n")
-            flat = grid.flatten(order='F')
-            for i in range(0, len(flat), 5):
-                o.write("".join(f"{v:>19.11E}" for v in flat[i:i + 5]) + "\n")
-
-        _write_grid(density_tot)
-        if density_mag is not None:
-            o.write("\n")
-            _write_grid(density_mag)
+        for position in chgcar["positions_direct"]:
+            o.write("  " + "".join(f"{x:>10.6f}" for x in position) + "\n")
+        for grid in grids:
+            o.write("\n" + "".join(f"{n:>5}" for n in grid.shape) + "\n")
+            values = grid.ravel(order='F').tolist()
+            for start in range(0, len(values), 500000):
+                part = values[start:start + 500000]
+                lines, rest = divmod(len(part), 5)
+                o.write(("%19.11E" * 5 + "\n") * lines % tuple(part[:5 * lines]))
+                if rest:
+                    o.write("%19.11E" * rest % tuple(part[-rest:]) + "\n")
 
 
-def task_charge_density(chgcar):
-    """2) Charge Density -- total electron density, unmodified.
-
-    Parameters
-    ----------
-    chgcar : dict
-        Output of ``read_CHGCAR``.
-
-    Returns
-    -------
-    ndarray
-        Total density grid (rho * V_cell).
-    """
-    return chgcar["density_tot"]
-
-
-def task_spin_density(chgcar):
-    """3) Spin Density -- magnetization rho_up - rho_down (ISPIN = 2 only).
-
-    Parameters
-    ----------
-    chgcar : dict
-        Output of ``read_CHGCAR``.
-
-    Returns
-    -------
-    ndarray
-        Magnetization grid (rho * V_cell).
-    """
-    if chgcar["ispin"] != 2:
-        print("ERROR! Task 3 (Spin Density) requires a spin-polarized "
-              "CHGCAR (ISPIN = 2); this file has no magnetization block.")
-        exit(1)
-    return chgcar["density_mag"]
-
-
-def task_spin_updown(chgcar):
-    """4) Spin-Up & Spin-Down Density (ISPIN = 2 only).
-
-    Parameters
-    ----------
-    chgcar : dict
-        Output of ``read_CHGCAR``.
-
-    Returns
-    -------
-    density_up : ndarray
-        (tot + mag) / 2 (rho * V_cell).
-    density_dw : ndarray
-        (tot - mag) / 2 (rho * V_cell).
-    """
-    if chgcar["ispin"] != 2:
-        print("ERROR! Task 4 (Spin-Up & Spin-Down Density) requires a "
-              "spin-polarized CHGCAR (ISPIN = 2); this file has no "
-              "magnetization block.")
-        exit(1)
-    density_up = (chgcar["density_tot"] + chgcar["density_mag"]) / 2.0
-    density_dw = (chgcar["density_tot"] - chgcar["density_mag"]) / 2.0
-    return density_up, density_dw
-
-
-def cell_volume(lattice_matrix):
-    """Return the unit-cell volume.
-
-    Parameters
-    ----------
-    lattice_matrix : ndarray, shape (3, 3)
-        Lattice vectors as rows (Å).
-
-    Returns
-    -------
-    float
-        |det(lattice_matrix)| (Å**3).
-    """
-    return abs(np.linalg.det(lattice_matrix))
-
-
-def prompt_axis(prompt_text="Enter the lattice axis (A/B/C): "):
-    """Prompt for a lattice axis, re-prompting on invalid input.
-
-    Parameters
-    ----------
-    prompt_text : str, optional
-        Prompt shown to the user.
-
-    Returns
-    -------
-    int
-        0, 1 or 2 for A, B or C.
-    """
-    valid = ('A', 'B', 'C')
-    axis = input(prompt_text).strip().upper()
-    while axis not in valid:
+def ask_axis(prompt):
+    """Ask for a lattice axis; return its index (0 = A, 1 = B, 2 = C)."""
+    while (axis := input(prompt).strip().upper()) not in ('A', 'B', 'C'):
         print("ERROR! Invalid entry, must be A, B, or C.")
-        axis = input(prompt_text).strip().upper()
-    return {'A': 0, 'B': 1, 'C': 2}[axis]
+    return 'ABC'.index(axis)
 
 
-def _build_plane_XY(lattice_matrix, ngrid, axis_idx):
-    """Build Cartesian X, Y grids for the plane normal to a lattice axis.
-
-    Parameters
-    ----------
-    lattice_matrix : ndarray, shape (3, 3)
-        Lattice vectors as rows (Å).
-    ngrid : tuple of int
-        Grid dimensions (NGXF, NGYF, NGZF).
-    axis_idx : int
-        Axis normal to the plane (0, 1, 2).
-
-    Returns
-    -------
-    X, Y : ndarray, shape (n2, n1)
-        In-plane coordinates (Å) of the grid points. Rows follow the second
-        in-plane axis and columns the first, as in VASPKIT .grd files, so a
-        value grid must be transposed with _plane_rows() before writing.
-
-    Notes
-    -----
-    X is measured along the first in-plane lattice vector and Y along the
-    in-plane direction perpendicular to it, so distances and angles are exact
-    for any cell and any axis. For a C-normal plane with a along x and b in
-    the xy plane (the usual slab setting) these are the Cartesian x and y.
-    """
-    other_idx = [i for i in range(3) if i != axis_idx]
-    n1, n2 = ngrid[other_idx[0]], ngrid[other_idx[1]]
-    vec1, vec2 = lattice_matrix[other_idx[0]], lattice_matrix[other_idx[1]]
-
-    # Orthonormal in-plane frame: e1 along vec1, e2 perpendicular to it in the plane
-    e1 = vec1 / np.linalg.norm(vec1)
-    vec2_perp = vec2 - (vec2 @ e1) * e1
-    e2 = vec2_perp / np.linalg.norm(vec2_perp)
-
-    i2, i1 = np.meshgrid(np.arange(n2), np.arange(n1), indexing='ij')
-    points = (i1 / n1)[..., np.newaxis] * vec1 + (i2 / n2)[..., np.newaxis] * vec2
-    X = points @ e1
-    Y = points @ e2
-    return X, Y
-
-
-def _plane_rows(array):
-    """Transpose an (n1, n2) plane array to the (n2, n1) layout of _build_plane_XY.
-
-    Parameters
-    ----------
-    array : ndarray, shape (n1, n2)
-        Values indexed by the first and second in-plane grid axes.
-
-    Returns
-    -------
-    ndarray, shape (n2, n1)
-    """
-    return np.asarray(array).T
-
-
-def _axis_positions(lattice_matrix, ngrid, axis_idx):
-    """Return Cartesian distances along a lattice axis at each grid point.
-
-    Parameters
-    ----------
-    lattice_matrix : ndarray, shape (3, 3)
-        Lattice vectors as rows (Å).
-    ngrid : tuple of int
-        Grid dimensions (NGXF, NGYF, NGZF).
-    axis_idx : int
-        Lattice axis (0, 1, 2).
-
-    Returns
-    -------
-    ndarray, shape (ngrid[axis_idx],)
-        Distances from the origin (Å).
-    """
-    n = ngrid[axis_idx]
-    length = np.linalg.norm(lattice_matrix[axis_idx])
-    return np.arange(n) / n * length
-
-
-def _slice_along_axis(grid, axis_idx, frac):
-    """Return a 2D cross-section of a 3D grid normal to a lattice axis.
-
-    Parameters
-    ----------
-    grid : ndarray, shape (nx, ny, nz)
-        3D grid.
-    axis_idx : int
-        Axis normal to the slice (0, 1, 2).
-    frac : float
-        Fractional coordinate of the slice (wrapped into [0, 1)).
-
-    Returns
-    -------
-    ndarray
-        Slice linearly interpolated between the two nearest grid planes.
-    """
-    n = grid.shape[axis_idx]
-    pos = (frac % 1.0) * n
-    i0 = int(np.floor(pos)) % n
-    i1 = (i0 + 1) % n
-    w = pos - np.floor(pos)
-    s0 = np.take(grid, i0, axis=axis_idx)
-    s1 = np.take(grid, i1, axis=axis_idx)
-    return (1 - w) * s0 + w * s1
-
-
-def _write_grd(path, array):
-    """Write a 2D array as a whitespace-delimited grid (readable by plotGrid.py).
-
-    Parameters
-    ----------
-    path : str
-        Output path.
-    array : ndarray
-        2D array to write.
-    """
-    # Scientific format keeps small densities (vacuum, PARCHG) that %.6f would round to 0
-    np.savetxt(path, array, fmt='%.8e')
-
-
-def task_slice(chgcar):
-    """1) Slice of Charge Density -- 2D cross-section of rho (e/A^3).
-
-    Prompts for the axis normal to the slice and the fractional
-    coordinate along it; the slice is linearly interpolated between grid
-    planes. Writes SLICE_X.grd, SLICE_Y.grd and CHGSLICE.grd.
-
-    Parameters
-    ----------
-    chgcar : dict
-        Output of ``read_CHGCAR``.
-    """
-    axis_idx = prompt_axis("Enter the lattice axis normal to the slice plane (A/B/C): ")
-    frac = _prompt_number("Enter the fractional coordinate along that axis (0-1): ")
-
-    volume = cell_volume(chgcar["lattice_matrix"])
-    density = chgcar["density_tot"] / volume
-    density_slice = _slice_along_axis(density, axis_idx, frac)
-
-    X, Y = _build_plane_XY(chgcar["lattice_matrix"], chgcar["ngrid"], axis_idx)
-
-    _write_grd("SLICE_X.grd", X)
-    _write_grd("SLICE_Y.grd", Y)
-    _write_grd("CHGSLICE.grd", _plane_rows(density_slice))
-    print("Wrote SLICE_X.grd, SLICE_Y.grd, CHGSLICE.grd")
-
-
-def task_linear_average(chgcar):
-    """5) Linear-Average Charge Density -- rho (e/A^3) averaged along one axis.
-
-    Prompts for the axis to average over, leaving a 2D map over the other
-    two. Writes LAVG_X.grd, LAVG_Y.grd and CHGLAVG.grd.
-
-    Parameters
-    ----------
-    chgcar : dict
-        Output of ``read_CHGCAR``.
-    """
-    axis_idx = prompt_axis("Enter the lattice axis to average over (A/B/C): ")
-    volume = cell_volume(chgcar["lattice_matrix"])
-    density = chgcar["density_tot"] / volume
-    density_avg = density.mean(axis=axis_idx)
-
-    X, Y = _build_plane_XY(chgcar["lattice_matrix"], chgcar["ngrid"], axis_idx)
-
-    _write_grd("LAVG_X.grd", X)
-    _write_grd("LAVG_Y.grd", Y)
-    _write_grd("CHGLAVG.grd", _plane_rows(density_avg))
-    print("Wrote LAVG_X.grd, LAVG_Y.grd, CHGLAVG.grd -- ready for plotGrid.py")
-
-
-def _planar_average_profile(chgcar, axis_idx):
-    """Average rho (e/A^3) over the plane normal to a lattice axis.
-
-    Parameters
-    ----------
-    chgcar : dict
-        Output of ``read_CHGCAR``.
-    axis_idx : int
-        Axis to profile along (0, 1, 2).
-
-    Returns
-    -------
-    positions : ndarray
-        Distances along the axis (Å).
-    profile : ndarray
-        Planar-averaged density (e/A^3).
-    """
-    other_idx = tuple(i for i in range(3) if i != axis_idx)
-    volume = cell_volume(chgcar["lattice_matrix"])
-    density = chgcar["density_tot"] / volume
-    profile = density.mean(axis=other_idx)
-    positions = _axis_positions(chgcar["lattice_matrix"], chgcar["ngrid"], axis_idx)
-    return positions, profile
-
-
-def task_planar_average(chgcar):
-    """6) Planar-Average Charge Density -- 1D profile of rho (e/A^3).
-
-    Prompts for the axis to profile along. Writes PLANAR_AVERAGE.dat.
-
-    Parameters
-    ----------
-    chgcar : dict
-        Output of ``read_CHGCAR``.
-    """
-    axis_idx = prompt_axis("Enter the lattice axis to profile along (A/B/C): ")
-    positions, profile = _planar_average_profile(chgcar, axis_idx)
-
-    out_path = "PLANAR_AVERAGE.dat"
-    with open(out_path, 'w') as f:
-        f.write("#Position(Angstrom) Planar-Averaged-Density(e/A^3)\n")
-        for pos, val in zip(positions, profile):
-            f.write(f"{pos:12.6f}{val:16.8f}\n")
-    print(f"Wrote {out_path}")
-
-
-def _circular_moving_average(profile, window_points):
-    """Periodic boxcar moving average via FFT convolution.
-
-    Parameters
-    ----------
-    profile : ndarray
-        Periodic 1D profile.
-    window_points : int
-        Window width in grid points (clipped to [1, len(profile)]). An even
-        width gets half weight on its two end points, so the window spans
-        exactly window_points grid spacings and stays centred.
-
-    Returns
-    -------
-    ndarray
-        Smoothed profile.
-    """
-    n = len(profile)
-    window_points = min(max(window_points, 1), n)
-    if window_points == n:
-        return np.full(n, profile.mean())
-    kernel = np.zeros(n)
-    half = window_points // 2
-    kernel[:half + 1] = 1.0
-    if half > 0:
-        kernel[-half:] = 1.0
-    if window_points % 2 == 0:
-        kernel[half] = 0.5
-        kernel[-half] = 0.5
-    kernel /= kernel.sum()
-    return np.real(np.fft.ifft(np.fft.fft(profile) * np.fft.fft(kernel)))
-
-
-def task_macroscopic_average(chgcar):
-    """7) Macroscopic-Average Charge Density -- smoothed planar average.
-
-    Prompts for the axis and the window length (Å), normally one
-    interplanar spacing; the task-6 profile is smoothed with a periodic
-    moving-window average. Writes MACROSCOPIC_AVERAGE.dat.
-
-    Parameters
-    ----------
-    chgcar : dict
-        Output of ``read_CHGCAR``.
-    """
-    axis_idx = prompt_axis("Enter the lattice axis to profile along (A/B/C): ")
-    positions, profile = _planar_average_profile(chgcar, axis_idx)
-
-    window_length = _prompt_number("Enter the macroscopic-averaging window "
-                                   "length in Angstrom (e.g. one interplanar "
-                                   "spacing): ",
-                                   valid=lambda x: x > 0,
-                                   error="ERROR! Invalid entry, enter a positive number.")
-    dz = positions[1] - positions[0]
-    window_points = max(1, round(window_length / dz))
-
-    macro = _circular_moving_average(profile, window_points)
-
-    out_path = "MACROSCOPIC_AVERAGE.dat"
-    with open(out_path, 'w') as f:
-        f.write("#Position(Angstrom) Planar-Average(e/A^3) Macroscopic-Average(e/A^3)\n")
-        for pos, pl, mc in zip(positions, profile, macro):
-            f.write(f"{pos:12.6f}{pl:16.8f}{mc:16.8f}\n")
-    print(f"Wrote {out_path}")
-
-
-def _trilinear_interp_periodic(grid, frac_coord):
-    """Trilinear interpolation of a periodic 3D grid.
-
-    Parameters
-    ----------
-    grid : ndarray, shape (nx, ny, nz)
-        3D grid.
-    frac_coord : array_like, shape (3,)
-        Fractional coordinates (wrapped into [0, 1)).
-
-    Returns
-    -------
-    float
-        Interpolated value.
-    """
-    nx, ny, nz = grid.shape
-    fx, fy, fz = (c % 1.0 for c in frac_coord)
-    x, y, z = fx * nx, fy * ny, fz * nz
-
-    x0, y0, z0 = int(np.floor(x)) % nx, int(np.floor(y)) % ny, int(np.floor(z)) % nz
-    x1, y1, z1 = (x0 + 1) % nx, (y0 + 1) % ny, (z0 + 1) % nz
-    wx, wy, wz = x - np.floor(x), y - np.floor(y), z - np.floor(z)
-
-    c000, c100 = grid[x0, y0, z0], grid[x1, y0, z0]
-    c010, c110 = grid[x0, y1, z0], grid[x1, y1, z0]
-    c001, c101 = grid[x0, y0, z1], grid[x1, y0, z1]
-    c011, c111 = grid[x0, y1, z1], grid[x1, y1, z1]
-
-    c00 = c000 * (1 - wx) + c100 * wx
-    c10 = c010 * (1 - wx) + c110 * wx
-    c01 = c001 * (1 - wx) + c101 * wx
-    c11 = c011 * (1 - wx) + c111 * wx
-
-    c0 = c00 * (1 - wy) + c10 * wy
-    c1 = c01 * (1 - wy) + c11 * wy
-
-    return c0 * (1 - wz) + c1 * wz
-
-
-def _prompt_fractional_point(prompt_text):
-    """Prompt for three fractional coordinates, re-prompting on invalid input.
-
-    Parameters
-    ----------
-    prompt_text : str
-        Prompt shown to the user.
-
-    Returns
-    -------
-    ndarray, shape (3,)
-        Fractional coordinates (a, b, c).
-    """
-    while True:
-        parts = input(prompt_text).split()
-        if len(parts) == 3:
-            try:
-                return np.array([float(x) for x in parts])
-            except ValueError:
-                pass
-        print("ERROR! Invalid entry, enter three numbers separated by spaces "
-              "(fractional a b c coordinates).")
-
-
-def _prompt_number(prompt_text, cast=float, valid=None, error="ERROR! Invalid entry, enter a number."):
-    """Prompt for one number, re-prompting on invalid input.
-
-    Parameters
-    ----------
-    prompt_text : str
-        Prompt shown to the user.
-    cast : type, optional
-        float (default) or int.
-    valid : callable, optional
-        Extra check on the value; re-prompts with ``error`` if it returns False.
-    error : str, optional
-        Message printed before re-prompting.
-
-    Returns
-    -------
-    float or int
-    """
+def ask_numbers(prompt, error="ERROR! Invalid entry, enter a number.", kind=float, count=1, low=-1e300, high=1e300):
+    """Ask until the input holds `count` numbers from low to high; return them as an array."""
     while True:
         try:
-            value = cast(input(prompt_text).strip())
+            values = [kind(x) for x in input(prompt).split()]
+            if len(values) == count and all(low <= x <= high for x in values):
+                return np.array(values)
         except ValueError:
-            print(error)
-            continue
-        if valid is None or valid(value):
-            return value
+            pass
         print(error)
 
 
-def task_line_profile(chgcar):
-    """8) Charge Density Along a Specified Path -- rho (e/A^3) along a line.
+def write_map(filenames, chgcar, axis, values):
+    """Write the X and Y coordinates (Å) of the plane normal to an axis, and the values, for plotGrid.py.
 
-    Prompts for two fractional end points and the number of sampling
-    points; values are trilinearly interpolated. Writes CHG_LINE.dat.
-
-    Parameters
-    ----------
-    chgcar : dict
-        Output of ``read_CHGCAR``.
+    X is along the first in-plane lattice vector and Y perpendicular to it.
+    Rows follow the second in-plane vector and columns the first, as in VASPKIT.
     """
-    point1 = _prompt_fractional_point("Enter the starting point (fractional a b c): ")
-    point2 = _prompt_fractional_point("Enter the ending point (fractional a b c): ")
-    n_points = _prompt_number("Enter the number of sampling points along the path: ",
-                              cast=int, valid=lambda x: x >= 2,
-                              error="ERROR! Invalid entry, enter an integer of at least 2.")
-
-    volume = cell_volume(chgcar["lattice_matrix"])
-    density = chgcar["density_tot"] / volume
-    lattice_matrix = chgcar["lattice_matrix"]
-
-    cart1 = point1 @ lattice_matrix
-    cart2 = point2 @ lattice_matrix
-    path_length = np.linalg.norm(cart2 - cart1)
-
-    distances = np.linspace(0.0, path_length, n_points)
-    values = np.empty(n_points)
-    for i, t in enumerate(np.linspace(0.0, 1.0, n_points)):
-        frac = (1 - t) * point1 + t * point2
-        values[i] = _trilinear_interp_periodic(density, frac)
-
-    out_path = "CHG_LINE.dat"
-    with open(out_path, 'w') as f:
-        f.write("#Distance(Angstrom) Density(e/A^3)\n")
-        for d, v in zip(distances, values):
-            f.write(f"{d:12.6f}{v:16.8f}\n")
-    print(f"Wrote {out_path}")
+    vector1, vector2 = np.delete(chgcar["lattice_matrix"], axis, axis=0)
+    n1, n2 = values.shape
+    length = np.linalg.norm(vector1)
+    along1, along2 = np.meshgrid(np.arange(n1) / n1, np.arange(n2) / n2)
+    X = along1 * length + along2 * (vector1 @ vector2) / length
+    Y = along2 * np.linalg.norm(np.cross(vector1, vector2)) / length
+    for filename, array in zip(filenames, (X, Y, values.T)):
+        # %.8e keeps small densities (vacuum, PARCHG)
+        np.savetxt(filename, array, fmt='%.8e')
+    return ", ".join(filenames)
 
 
-def task_build_supercell(chgcar):
-    """9) Build Supercell of Charge Density -- diagonal (n1, n2, n3) tiling.
+def write_table(filename, header, *columns):
+    """Write a position column and the densities, in scientific format to keep small ones (vacuum, PARCHG)."""
+    np.savetxt(filename, np.column_stack(columns), fmt="%12.6f" + "%16.8E" * (len(columns) - 1),
+               header=header, comments='#')
+    return filename
 
-    Prompts for the integer multiples along A, B and C. Writes
-    CHGCAR_SUPERCELL.vasp.
 
-    Parameters
-    ----------
-    chgcar : dict
-        Output of ``read_CHGCAR``.
+def get_height(lattice_matrix, axis):
+    """Return the height of the cell along an axis: the distance between its two faces, not the vector length."""
+    return 1 / np.linalg.norm(np.linalg.inv(lattice_matrix)[:, axis])
 
-    Notes
-    -----
-    Tiled values are scaled by n1*n2*n3, since CHGCAR stores
-    rho(r) * V_cell and plain tiling would leave them normalized to the
-    original (smaller) cell volume.
-    """
+
+def interpolate_plane(density, axis, fraction):
+    """Return the plane at a fractional coordinate, from the two nearest grid planes."""
+    position = fraction % 1.0 * density.shape[axis]
+    lower = int(position)
+    weight = position - lower
+    return ((1 - weight) * np.take(density, lower, axis, mode='wrap')
+            + weight * np.take(density, lower + 1, axis, mode='wrap'))
+
+
+def slice_density(chgcar):
+    """1) Density of a plane normal to an axis."""
+    axis = ask_axis("Enter the lattice axis normal to the slice plane (A/B/C): ")
+    fraction = ask_numbers("Enter the fractional coordinate along that axis (0-1): ")[0]
+    return write_map(("SLICE_X.grd", "SLICE_Y.grd", "CHGSLICE.grd"), chgcar, axis,
+                     interpolate_plane(chgcar["density"], axis, fraction))
+
+
+def write_total(chgcar):
+    """2) Total density."""
+    write_CHGCAR("CHGTOT.vasp", chgcar, chgcar["grids"][0])
+    return "CHGTOT.vasp"
+
+
+def write_spin(chgcar):
+    """3) Magnetization density, up - down."""
+    write_CHGCAR("CHGMAG.vasp", chgcar, chgcar["grids"][1])
+    return "CHGMAG.vasp"
+
+
+def write_spin_channels(chgcar):
+    """4) Spin-up and spin-down densities, (total +- magnetization) / 2."""
+    total, magnetization = chgcar["grids"]
+    write_CHGCAR("CHGUP.vasp", chgcar, (total + magnetization) / 2)
+    write_CHGCAR("CHGDW.vasp", chgcar, (total - magnetization) / 2)
+    return "CHGUP.vasp, CHGDW.vasp"
+
+
+def average_linear(chgcar):
+    """5) Density averaged along an axis, as a 2D map."""
+    axis = ask_axis("Enter the lattice axis to average over (A/B/C): ")
+    return write_map(("LAVG_X.grd", "LAVG_Y.grd", "CHGLAVG.grd"), chgcar, axis,
+                     chgcar["density"].mean(axis=axis)) + " -- ready for plotGrid.py"
+
+
+def ask_profile(chgcar):
+    """Ask for an axis; return the heights of its grid planes (Å) and their average densities."""
+    axis = ask_axis("Enter the lattice axis to profile along (A/B/C): ")
+    profile = np.moveaxis(chgcar["density"], axis, 0).mean(axis=(1, 2))
+    return np.arange(len(profile)) / len(profile) * get_height(chgcar["lattice_matrix"], axis), profile
+
+
+def average_planar(chgcar):
+    """6) Density averaged over the planes normal to an axis."""
+    return write_table("PLANAR_AVERAGE.dat", "Position(Angstrom) Planar-Averaged-Density(e/A^3)", *ask_profile(chgcar))
+
+
+def average_macroscopic(chgcar):
+    """7) Planar average, smoothed with a periodic moving window."""
+    heights, profile = ask_profile(chgcar)
+    window = ask_numbers("Enter the macroscopic-averaging window length in Angstrom (e.g. one interplanar spacing): ",
+                         "ERROR! Invalid entry, enter a positive number.", low=np.nextafter(0, 1))[0]
+    n = len(profile)
+    steps = min(max(round(window / heights[1]), 1), n)
+    # An even window ends on grid points, which count half
+    half = steps // 2
+    weights = np.ones(2 * half + 1)
+    if steps % 2 == 0:
+        weights[[0, -1]] = 0.5
+    smooth = np.convolve(np.pad(profile, half, mode='wrap'), weights / steps, mode='valid')
+    return write_table("MACROSCOPIC_AVERAGE.dat",
+                       "Position(Angstrom) Planar-Average(e/A^3) Macroscopic-Average(e/A^3)", heights, profile, smooth)
+
+
+def profile_line(chgcar):
+    """8) Density along a line between two points, interpolated from the 8 grid points around each position."""
+    error = "ERROR! Invalid entry, enter three numbers separated by spaces (fractional a b c coordinates)."
+    start = ask_numbers("Enter the starting point (fractional a b c): ", error, count=3)
+    end = ask_numbers("Enter the ending point (fractional a b c): ", error, count=3)
+    n_points = ask_numbers("Enter the number of sampling points along the path: ",
+                           "ERROR! Invalid entry, enter an integer of at least 2.", kind=int, low=2)[0]
+    steps = np.linspace(0, 1, n_points)[:, np.newaxis]
+    position = ((1 - steps) * start + steps * end) % 1.0 * chgcar["ngrid"]
+    corner = np.floor(position).astype(int)
+    density = 0
+    for shift in np.ndindex(2, 2, 2):
+        weight = np.where(shift, position - corner, 1 - position + corner).prod(axis=1)
+        density = density + weight * chgcar["density"][tuple(((corner + shift) % chgcar["ngrid"]).T)]
+    distance = np.linspace(0, np.linalg.norm((end - start) @ chgcar["lattice_matrix"]), n_points)
+    return write_table("CHG_LINE.dat", "Distance(Angstrom) Density(e/A^3)", distance, density)
+
+
+def build_supercell(chgcar):
+    """9) Repeat the cell n1 x n2 x n3 times; the grids grow with the volume, because they hold density x volume."""
     print("\nBuild Supercell of Charge Density: diagonal transformation only "
           "(n1 x n2 x n3 integer multiples).")
-    n1, n2, n3 = (_prompt_number(f"Enter the multiple along axis {axis}: ",
-                                 cast=int, valid=lambda x: x >= 1,
-                                 error="ERROR! Invalid entry, enter a positive integer.")
-                  for axis in "ABC")
-
-    replication_factor = n1 * n2 * n3
-    new_lattice = chgcar["lattice_matrix"] * np.array([[n1], [n2], [n3]])
-
-    new_density_tot = replication_factor * np.tile(chgcar["density_tot"], (n1, n2, n3))
-    new_density_mag = None
-    if chgcar["ispin"] == 2:
-        new_density_mag = replication_factor * np.tile(chgcar["density_mag"], (n1, n2, n3))
-
-    # Replicate atomic positions element-by-element so the output stays
-    # grouped into contiguous element blocks, matching new_atom_counts.
-    multiples = np.array([n1, n2, n3])
-    position_blocks = []
-    start = 0
-    for count in chgcar["atom_counts"]:
-        block = chgcar["positions_direct"][start:start + count]
-        start += count
-        replicas = [(block + np.array([i, j, k])) / multiples
-                    for i in range(n1) for j in range(n2) for k in range(n3)]
-        position_blocks.append(np.vstack(replicas))
-    new_positions = np.vstack(position_blocks)
-    new_atom_counts = [c * replication_factor for c in chgcar["atom_counts"]]
-
-    new_ngrid = (chgcar["ngrid"][0] * n1, chgcar["ngrid"][1] * n2, chgcar["ngrid"][2] * n3)
-
-    out_path = "CHGCAR_SUPERCELL.vasp"
-    write_CHGCAR(out_path, new_lattice, chgcar["elements"], new_atom_counts,
-                new_positions, new_ngrid, new_density_tot, new_density_mag)
-    print(f"Wrote {out_path} ({n1}x{n2}x{n3} supercell, grid {new_ngrid})")
+    multiples = np.array([ask_numbers(f"Enter the multiple along axis {axis}: ",
+                                      "ERROR! Invalid entry, enter a positive integer.", kind=int, low=1)[0]
+                          for axis in 'ABC'])
+    # Repeat the atoms element by element, so that the elements stay grouped
+    cells = np.array(list(np.ndindex(*multiples)))[:, np.newaxis]
+    blocks = np.split(chgcar["positions_direct"], np.cumsum(chgcar["atom_counts"])[:-1])
+    supercell = {**chgcar,
+                 "lattice_matrix":   chgcar["lattice_matrix"] * multiples[:, np.newaxis],
+                 "atom_counts":      [count * len(cells) for count in chgcar["atom_counts"]],
+                 "positions_direct": np.vstack([((block + cells) / multiples).reshape(-1, 3) for block in blocks])}
+    grids = [np.tile(grid, multiples) * len(cells) for grid in chgcar["grids"]]
+    write_CHGCAR("CHGCAR_SUPERCELL.vasp", supercell, *grids)
+    return f"CHGCAR_SUPERCELL.vasp ({'x'.join(map(str, multiples))} supercell, grid {grids[0].shape})"
 
 
-def task_stm_simulation(chgcar):
-    """10) STM Simulation -- Tersoff-Hamann-style image.
-
-    Constant-height mode writes the density map rho(x,y) (e/A^3) at a
-    fixed height to STM_DENSITY.grd; constant-current mode writes the
-    height map z(x,y) (Å) where the density first crosses a threshold,
-    scanning in from vacuum, to STM_TOPOGRAPHY.grd. Both modes also write
-    STM_X.grd and STM_Y.grd.
-
-    Parameters
-    ----------
-    chgcar : dict
-        Output of ``read_CHGCAR``, typically from a PARCHG near E_F.
-
-    Notes
-    -----
-    Assumes the surface normal is axis C with vacuum on the +C side.
-    """
-    volume = cell_volume(chgcar["lattice_matrix"])
-    density = chgcar["density_tot"] / volume
-
+def simulate_STM(chgcar):
+    """10) Tersoff-Hamann STM image, seen from +C: density at a height, or height of a density."""
     print("""
 STM Simulation modes:
 1) Constant-height
 2) Constant-current""")
-    while True:
-        mode = input("Enter Choice: ").strip()
-        if mode in ('1', '2'):
-            break
+    while (mode := input("Enter Choice: ").strip()) not in ('1', '2'):
         print("ERROR! Choose again.")
 
-    X, Y = _build_plane_XY(chgcar["lattice_matrix"], chgcar["ngrid"], 2)
-    _write_grd("STM_X.grd", X)
-    _write_grd("STM_Y.grd", Y)
-
+    names = ("STM_X.grd", "STM_Y.grd", "STM_DENSITY.grd" if mode == '1' else "STM_TOPOGRAPHY.grd")
+    density = chgcar["density"]
     if mode == '1':
-        frac_c = _prompt_number("Enter the fractional height along axis C (0-1): ")
-        image = _slice_along_axis(density, 2, frac_c)
-        out_path = "STM_DENSITY.grd"
-        _write_grd(out_path, _plane_rows(image))
-    else:
-        threshold = _prompt_number("Enter the target density threshold (e/A^3): ",
-                                   valid=lambda x: x > 0,
-                                   error="ERROR! Invalid entry, enter a positive number.")
-        nz = density.shape[2]
-        # Height along the surface normal: projection of c onto n = (a x b)/|a x b|
-        lattice_matrix = chgcar["lattice_matrix"]
-        normal = np.cross(lattice_matrix[0], lattice_matrix[1])
-        c_height = abs(lattice_matrix[2] @ normal) / np.linalg.norm(normal)
+        fraction = ask_numbers("Enter the fractional height along axis C (0-1): ")[0]
+        return write_map(names, chgcar, 2, interpolate_plane(density, 2, fraction))
 
-        height_map = np.full(density.shape[:2], np.nan)
-        found = np.zeros(density.shape[:2], dtype=bool)
-        for k in range(nz - 1, -1, -1):
-            layer = density[:, :, k]
-            newly_crossed = (~found) & (layer >= threshold)
-            height_map[newly_crossed] = (k / nz) * c_height
-            found |= newly_crossed
-        if not found.all():
-            print("WARNING! The density threshold was not reached (scanning "
-                  "in from the vacuum side, +C) for some (x, y) points; "
-                  "those entries are written as NaN.")
-
-        out_path = "STM_TOPOGRAPHY.grd"
-        _write_grd(out_path, _plane_rows(height_map))
-
-    print(f"Wrote STM_X.grd, STM_Y.grd, {out_path}")
+    # Scan down from the emptiest plane (the vacuum), so that the layer can be anywhere in the cell
+    n = density.shape[2]
+    start = density.mean(axis=(0, 1)).argmin() + 1
+    density = np.roll(density, -start, axis=2)
+    low, high = max(density[:, :, -1].max(), 0), density.max()
+    threshold = ask_numbers("Enter the target density threshold (e/A^3): ",
+                            f"ERROR! Invalid entry, enter a positive number between {low:.3e} (vacuum) "
+                            f"and {high:.3e} (highest density).", low=np.nextafter(low, np.inf), high=high)[0]
+    reached = density >= threshold
+    plane = n - 1 - reached[:, :, ::-1].argmax(axis=2)[..., np.newaxis]
+    below, above = (np.take_along_axis(density, index, axis=2)[..., 0] for index in (plane, (plane + 1) % n))
+    # Density decays exponentially into the vacuum: its logarithm gives the point between the two planes
+    with np.errstate(divide='ignore', invalid='ignore'):
+        step = np.log(below / threshold) / np.log(below / np.maximum(above, 1e-99))
+    height = np.where(reached.any(axis=2), plane[..., 0] + step + start, np.nan)
+    height -= n * (np.nanmin(height) >= n)
+    if np.isnan(height).any():
+        print("WARNING! The density threshold was not reached (scanning "
+              "in from the vacuum side, +C) for some (x, y) points; "
+              "those entries are written as NaN.")
+    return write_map(names, chgcar, 2, height / n * get_height(chgcar["lattice_matrix"], 2))
 
 
 def main():
-    """Parse arguments, read the CHGCAR, and dispatch the chosen task."""
+    """Read the file, ask for a task and run it."""
     if '-h' in argv or '--help' in argv or len(argv) != 2:
         usage()
 
-    chgcar_path = argv[1]
-
-    chgcar = read_CHGCAR(chgcar_path)
-    print(f"Read {chgcar_path}: grid {chgcar['ngrid']}, "
-          f"{chgcar['total_atoms']} atoms, ISPIN = {chgcar['ispin']}")
+    chgcar = read_CHGCAR(argv[1])
+    ispin = len(chgcar["grids"])
+    print(f"Read {argv[1]}: grid {chgcar['ngrid']}, {chgcar['total_atoms']} atoms, ISPIN = {ispin}")
 
     print("""
 Choices of charge-density analysis:
@@ -1041,57 +424,16 @@ Choices of charge-density analysis:
  8) Charge Density Along a Specified Path
  9) Build Supercell of Charge Density
 10) STM Simulation""")
-    valid_choices = [str(i) for i in range(1, 11)]
-    while True:
-        task = input("Enter Choice: ").strip()
-        if task in valid_choices:
-            break
+    tasks = {'1': slice_density, '2': write_total, '3': write_spin, '4': write_spin_channels, '5': average_linear,
+             '6': average_planar, '7': average_macroscopic, '8': profile_line, '9': build_supercell, '10': simulate_STM}
+    while (task := input("Enter Choice: ").strip()) not in tasks:
         print("ERROR! Choose again.")
-
-    common_args = (chgcar["lattice_matrix"], chgcar["elements"], chgcar["atom_counts"],
-                   chgcar["positions_direct"], chgcar["ngrid"])
-
-    if task == '1':
-        task_slice(chgcar)
-
-    elif task == '2':
-        density_tot = task_charge_density(chgcar)
-        out_path = "CHGTOT.vasp"
-        write_CHGCAR(out_path, *common_args, density_tot)
-        print(f"Wrote {out_path}")
-
-    elif task == '3':
-        density_mag = task_spin_density(chgcar)
-        out_path = "CHGMAG.vasp"
-        write_CHGCAR(out_path, *common_args, density_mag)
-        print(f"Wrote {out_path}")
-
-    elif task == '4':
-        density_up, density_dw = task_spin_updown(chgcar)
-        up_path = "CHGUP.vasp"
-        dw_path = "CHGDW.vasp"
-        write_CHGCAR(up_path, *common_args, density_up)
-        write_CHGCAR(dw_path, *common_args, density_dw)
-        print(f"Wrote {up_path}, {dw_path}")
-
-    elif task == '5':
-        task_linear_average(chgcar)
-
-    elif task == '6':
-        task_planar_average(chgcar)
-
-    elif task == '7':
-        task_macroscopic_average(chgcar)
-
-    elif task == '8':
-        task_line_profile(chgcar)
-
-    elif task == '9':
-        task_build_supercell(chgcar)
-
-    elif task == '10':
-        task_stm_simulation(chgcar)
+    if task in ('3', '4') and ispin != 2:
+        print(f"ERROR! Task {task} ({'Spin Density' if task == '3' else 'Spin-Up & Spin-Down Density'}) requires a "
+              "spin-polarized CHGCAR (ISPIN = 2); this file has no magnetization block.")
+        exit(1)
+    print(f"Wrote {tasks[task](chgcar)}")
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
