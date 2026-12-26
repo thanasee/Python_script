@@ -78,115 +78,71 @@ _ELEMENT_MAGMOM = [
 
 
 def read_POSCAR(filepath):
-    """Read a VASP POSCAR file and return its contents as a dictionary.
+    """Read a VASP4/5/6 POSCAR into a dictionary.
 
-    Supports both VASP4 (no element line) and VASP5 (with element line) formats,
-    scalar and negative (volume-based) scaling factors, a 3-component scaling
-    vector, Selective Dynamics, and both Direct and Cartesian coordinate modes.
-
-    Parameters
-    ----------
-    filepath : str
-        Path to the POSCAR file to read.
-
-    Returns
-    -------
-    dict with keys:
-        lattice_matrix      : np.ndarray, shape (3, 3)  — lattice vectors in Å
-        elements            : list[str]                 — element symbols
-        atom_counts         : list[int]                 — number of atoms per element
-        total_atoms         : int                       — total number of atoms
-        is_direct           : bool                      — whether Direct coordinates are used
-        positions_cartesian : np.ndarray, shape (N, 3)  — Cartesian coordinates in Å
-        positions_direct    : np.ndarray, shape (N, 3)  — fractional coordinates
-        species             : list[str]                 — element symbol per atom
-        selective_dynamics  : bool                      — whether Selective Dynamics is present
-        flags               : np.ndarray or None        — T/F flags per atom, or None
+    Handles 1 or 3 scaling factors (negative = target volume), Selective Dynamics,
+    and Direct or Cartesian input. Lattice vectors are rows, in Å.
     """
     if not os.path.exists(filepath):
         print(f"ERROR!\nFile: {filepath} does not exist.")
         exit(1)
 
-    with open(filepath, 'r') as poscar:
-        lines = poscar.readlines()
+    with open(filepath, 'r') as f:
+        lines = f.readlines()
 
-    # Parse the scaling factor (line 2):
-    # - 1 value  : uniform scalar; negative means target volume in Å**3
-    # - 3 values : per-axis scale applied row-wise to the lattice matrix
-    if len(lines[1].split()) == 1:
-        raw_scale = float(lines[1])
-        raw_lattice_matrix = np.array([[float(x) for x in line.split()]
-                                       for line in lines[2:5]])
-        if raw_scale < 0:
-            volume = np.abs(np.linalg.det(raw_lattice_matrix))
-            scale = np.cbrt(np.abs(raw_scale) / volume)
-        elif raw_scale == 0:
-            print("ERROR! The scaling factor must be not zero.")
+    try:
+        # Scaling factor: 1 value, or 3 values for the x, y, z components
+        scale = np.array(lines[1].split(), dtype=float)
+        if len(scale) not in (1, 3) or not scale.all():
+            print("ERROR! The scaling factor must be 1 or 3 non-zero numbers.")
             exit(1)
+        lattice_matrix = np.array([line.split()[:3] for line in lines[2:5]], dtype=float)
+        if len(scale) == 1 and scale[0] < 0:
+            scale = np.cbrt(-scale / np.abs(np.linalg.det(lattice_matrix)))
+        lattice_matrix = lattice_matrix * scale
+
+        if lines[5].split()[0].isdecimal():
+            # VASP4 has no element line: use POTCAR, or ask
+            atom_counts = [int(x) for x in lines[5].split()]
+            start = 6
+            elements = read_POTCAR(os.path.join(os.path.dirname(os.path.abspath(filepath)), "POTCAR"))
+            if elements is None or len(elements) != len(atom_counts):
+                elements = [None] * len(atom_counts)
+                while None in elements:
+                    missing = [i for i, e in enumerate(elements) if e is None]
+                    names = input(f"Enter the name of species No. {missing[0] + 1:>3}: ").split()
+                    for name, idx in zip(names, missing):
+                        if name in _ELEMENT_SYMBOLS:
+                            elements[idx] = name
+                        else:
+                            print("ERROR! The name of species must be a valid element symbol.")
         else:
-            scale = raw_scale
-        lattice_matrix = raw_lattice_matrix * scale
-    elif len(lines[1].split()) == 3:
-        scale = np.array(list(map(float, lines[1].split())))
-        lattice_matrix = np.array([[float(x) * scale[i] for i, x in enumerate(line.split())]
-                                   for line in lines[2:5]])
-    else:
-        print("ERROR! The scaling factor must be 1 or 3 components.")
+            # Strip POTCAR suffixes such as '_pv' or '/hash'
+            elements = [name.split('/')[0].split('_')[0] for name in lines[5].split()]
+            atom_counts = [int(x) for x in lines[6].split()]
+            start = 7
+        if len(elements) != len(atom_counts):
+            raise ValueError
+        total_atoms = sum(atom_counts)
+
+        # As in VASP, only the first letter counts: S = Selective dynamics, C or K = Cartesian
+        selective_dynamics = lines[start].strip().lower().startswith('s')
+        start += selective_dynamics
+        is_direct = not lines[start].strip().lower().startswith(('c', 'k'))
+        rows = [lines[start + 1 + i].split() for i in range(total_atoms)]
+        positions = np.array([row[:3] for row in rows], dtype=float).reshape(total_atoms, 3)
+        flags = np.array([row[3:6] for row in rows]).reshape(total_atoms, 3) if selective_dynamics else None
+    except (IndexError, ValueError):
+        print(f"ERROR!\nFile: {filepath} is incomplete or not in POSCAR format.")
         exit(1)
 
-    # Detect VASP4 vs VASP5 format by checking whether line 6 starts with a number.
-    # VASP4 has no element-symbol line, so the user is prompted for species names.
-    is_number = lines[5].split()[0].isdecimal()
-    if is_number:
-        # VASP4 format: no element line -> try POTCAR, else prompt user
-        atom_counts = [int(x) for x in lines[5].split()]
-        potcar_path = os.path.join(os.path.dirname(os.path.abspath(filepath)), "POTCAR")
-        elements = read_POTCAR(potcar_path)
-        if elements is None or len(elements) != len(atom_counts):
-            elements = [None] * len(atom_counts)
-            while None in elements:
-                missing = [i for i, e in enumerate(elements) if e is None]
-                names = input(f"Enter the name of species No. {missing[0] + 1:>3}: ").strip().split()
-                for name, idx in zip(names, missing):
-                    if name in _ELEMENT_SYMBOLS:
-                        elements[idx] = name
-                    else:
-                        print("ERROR! The name of species must be a valid element symbol.")
-        selective_dynamics = lines[6].lower().startswith('s')
-        position_start = 8 if selective_dynamics else 7
-    else:
-        # VASP5 format: element symbols present.
-        # Strip potential PAW/GGA suffixes such as '_pv' or '/GGA'.
-        names = lines[5].split()
-        elements = [name.split('/')[0].split('_')[0] for name in names]
-        atom_counts = [int(x) for x in lines[6].split()]
-        selective_dynamics = lines[7].lower().startswith('s')
-        position_start = 9 if selective_dynamics else 8
-
-    # Read atomic positions
-    total_atoms = sum(atom_counts)
-    position_stop = position_start + total_atoms
-    positions = np.array([[float(x) for x in lines[i].split()[:3]]
-                          for i in range(position_start, position_stop)])
-
-    # Build a per-atom species list (e.g. ['Mo', 'Mo', 'S', 'S', 'S'])
-    species = [x for i, x in enumerate(elements)
-               for _ in range(atom_counts[i])]
-
-    # Read Selective Dynamics T/F flags if present
-    flags = None
-    if selective_dynamics:
-        flags = np.array([[x for x in lines[i].split()[3:6]]
-                          for i in range(position_start, position_stop)])
-
-    # Convert coordinates to both Direct and Cartesian representations
-    is_direct = lines[position_start - 1].strip().lower().startswith('d')
     if is_direct:
         positions_direct = positions % 1.0
-        positions_cartesian = direct_to_cartesian(lattice_matrix, positions_direct)
+        # A tiny negative value (-1e-17) wraps to exactly 1.0; the second % brings it back to 0
+        positions_cartesian = (positions_direct % 1.0) @ lattice_matrix
     else:
         positions_cartesian = positions * scale
-        positions_direct = cartesian_to_direct(lattice_matrix, positions_cartesian)
+        positions_direct = (positions_cartesian @ np.linalg.inv(lattice_matrix)) % 1.0
 
     return {"lattice_matrix":      lattice_matrix,
             "elements":            elements,
@@ -195,354 +151,113 @@ def read_POSCAR(filepath):
             "is_direct":           is_direct,
             "positions_cartesian": positions_cartesian,
             "positions_direct":    positions_direct,
-            "species":             species,
+            "species":             [e for e, n in zip(elements, atom_counts) for _ in range(n)],
             "selective_dynamics":  selective_dynamics,
-            "flags":               flags if selective_dynamics else None}
+            "flags":               flags}
 
 
 def read_POTCAR(filepath):
-    """Read element symbols from a POTCAR file's TITEL lines.
-
-    Parameters
-    ----------
-    filepath : str
-        Path to the POTCAR file.
-
-    Returns
-    -------
-    elements : list[str] or None
-        Element symbols in POTCAR order (PAW suffixes stripped), or None
-        if the POTCAR file does not exist.
-    """
+    """Return the element symbols from the TITEL lines, or None if there is no POTCAR."""
     if not os.path.exists(filepath):
-        elements = None
-        return elements
+        return None
 
     with open(filepath, 'r') as f:
         names = [line.split()[3] for line in f if line.strip().startswith('TITEL')]
-    elements = [name.split('/')[0].split('_')[0] for name in names]
-    return elements
+    return [name.split('/')[0].split('_')[0] for name in names]
 
 
-def direct_to_cartesian(lattice_matrix, positions_direct):
-    """Convert fractional (Direct) coordinates to Cartesian coordinates.
+def build_magmom(species):
+    """Return the MAGMOM value in the atom order of the POSCAR, e.g. '3*5.0 6*0.6'.
 
-    Uses the relation:  r_cart = r_direct @ lattice_matrix
-
-    Parameters
-    ----------
-    lattice_matrix    : np.ndarray, shape (3, 3) — row vectors of the lattice in Å
-    positions_direct  : np.ndarray, shape (N, 3) — fractional coordinates
-
-    Returns
-    -------
-    positions_cartesian : np.ndarray, shape (N, 3) — Cartesian coordinates in Å
+    Elements without a magnetic default (0.6) use the number of unpaired electrons of the
+    free atom if there is only one such atom, because an isolated atom can keep its moment.
     """
-
-    positions = positions_direct % 1.0
-    positions_cartesian = positions @ lattice_matrix
-
-    return positions_cartesian
-
-
-def cartesian_to_direct(lattice_matrix, positions_cartesian):
-    """Convert Cartesian coordinates to fractional (Direct) coordinates.
-
-    Uses the relation:  r_direct = r_cart @ lattice_matrix⁻¹
-
-    Parameters
-    ----------
-    lattice_matrix      : np.ndarray, shape (3, 3) — row vectors of the lattice in Å
-    positions_cartesian : np.ndarray, shape (N, 3) — Cartesian coordinates in Å
-
-    Returns
-    -------
-    positions_direct : np.ndarray, shape (N, 3) — fractional coordinates in [0, 1)
-    """
-
-    positions_direct = (positions_cartesian @ np.linalg.inv(lattice_matrix)) % 1.0
-
-    return positions_direct
-
-
-def get_default_magmom(element):
-    """Look up the default initial magnetic moment (mu_B) for an element.
-
-    Parameters
-    ----------
-    element : str — element symbol
-
-    Returns
-    -------
-    float — default moment from _ELEMENT_MAGMOM, or 0.6 if not found
-    """
-    try:
-        idx = _ELEMENT_SYMBOLS.index(element)
-        return _ELEMENT_MAGMOM[idx]
-    except ValueError:
-        return 0.6
-
-
-def get_unpaired_electrons(element):
-    """Look up the free-atom ground-state unpaired electron count for an element.
-
-    Parameters
-    ----------
-    element : str — element symbol
-
-    Returns
-    -------
-    float — value from _ELEMENT_UNPAIRED, or 0.6 if not found
-    """
-    try:
-        idx = _ELEMENT_SYMBOLS.index(element)
-        return _ELEMENT_UNPAIRED[idx]
-    except ValueError:
-        return 0.6
-
-
-def build_default_magmom_values(unique_elements, element_counts):
-    """Look up the initial magnetic moment for every unique element.
-
-    Normally uses the _ELEMENT_MAGMOM bulk-default table. If an element's
-    default is 0.6 (the non-magnetic placeholder) and only one atom of it
-    exists in the structure, use its free-atom unpaired-electron count
-    (_ELEMENT_UNPAIRED, Hund's rule) instead — an isolated atom can carry
-    its atomic moment even when the element is non-magnetic in bulk.
-
-    Parameters
-    ----------
-    unique_elements : list[str]      — unique element symbols, first-occurrence order
-    element_counts  : dict[str, int] — element -> total atom count in the structure
-
-    Returns
-    -------
-    dict[str, float] — element -> magnetic moment (mu_B)
-    """
-    magmom_values = {}
-    for element in unique_elements:
-        default = get_default_magmom(element)
-        if default == 0.6 and element_counts[element] == 1:
-            default = float(get_unpaired_electrons(element))
-        magmom_values[element] = default
-    return magmom_values
-
-
-def build_magmom_string(species, magmom_values):
-    """Expand per-element moments to per-atom order and run-length-encode.
-
-    Consecutive atoms sharing the same moment are compressed into VASP's
-    'count*value' shorthand, matching the atom order of the POSCAR file.
-
-    Parameters
-    ----------
-    species        : list[str]         — per-atom element labels, in POSCAR file order
-    magmom_values  : dict[str, float]  — element -> magnetic moment
-
-    Returns
-    -------
-    str — MAGMOM tag value, e.g. '3*5.0 2*0.6 4*1.0'
-    """
-    per_atom = list(zip(species, (round(magmom_values[s], 1) for s in species)))
+    counts = Counter(species)
     groups = []
-    for (_, value), group in groupby(per_atom):
-        count = len(list(group))
-        groups.append(f"{count}*{value:.1f}")
+    for element, atoms in groupby(species):
+        moment = 0.6
+        if element in _ELEMENT_SYMBOLS:
+            index = _ELEMENT_SYMBOLS.index(element)
+            moment = _ELEMENT_MAGMOM[index]
+            if moment == 0.6 and counts[element] == 1:
+                moment = _ELEMENT_UNPAIRED[index]
+        groups.append(f"{len(list(atoms))}*{moment:.1f}")
     return " ".join(groups)
 
 
-_TAG_PATTERN = re.compile(r'^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=')
+def set_tags(text, tags):
+    """Return the INCAR text with the given tags set; the value None removes a tag.
 
-
-def read_INCAR(filepath):
-    """Read an existing INCAR file into a list of lines, keeping comments.
-
-    Parameters
-    ----------
-    filepath : str
-
-    Returns
-    -------
-    list[str] — all lines of the file, including '#'/'!' comment lines
+    Tags can share a line (';'), continue on the next line ('\\') or be followed by a comment
+    ('#' or '!'). Missing tags are added at the end, and repeated ones are written once.
     """
-    with open(filepath, 'r') as f:
-        lines = f.readlines()
-    return lines
-
-
-def default_INCAR_lines(magmom_string):
-    """Build a fresh INCAR from the standard spin-polarized template.
-
-    Used only when no INCAR is found in the current directory.
-
-    Parameters
-    ----------
-    magmom_string : str — MAGMOM tag value
-
-    Returns
-    -------
-    list[str] — INCAR lines, ready to write
-    """
-    template = [
-        ("ISMEAR",  "0"),
-        ("SIGMA",   "0.05"),
-        ("LWAVE",   ".FALSE."),
-        ("LCHARG",  ".FALSE."),
-        ("ISPIN",   "2"),
-        ("MAGMOM",  magmom_string),
-        ("IBRION",  "2"),
-        ("NSW",     "200"),
-        ("NELMIN",  "5"),
-        ("EDIFF",   "1E-5"),
-        ("EDIFFG",  "-1E-2"),
-        ("ENCUT",   "520"),
-    ]
-    return [f"{tag} = {value}\n" for tag, value in template]
-
-
-def find_tag_line(lines, tag):
-    """Return the index of the (uncommented) line that sets `tag`, or None.
-
-    Parameters
-    ----------
-    lines : list[str]
-    tag   : str — INCAR tag name, e.g. 'MAGMOM'
-
-    Returns
-    -------
-    int or None
-    """
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if stripped.startswith('#') or stripped.startswith('!'):
+    if text and not text.endswith('\n'):
+        text += '\n'
+    missing = {tag: value for tag, value in tags.items() if value is not None}
+    lines = []
+    for line in re.findall(r'(?:[^#!\n]*\\[ \t]*\n)*[^\n]*\n', text):
+        code = re.split('[#!]', line)[0]
+        statements = code.split(';')
+        kept, is_changed = [], False
+        for statement in statements:
+            tag, _, value = statement.partition('=')
+            tag = tag.strip().upper()
+            if tag not in tags:
+                kept.append(statement.strip())
+            elif tag in missing and value.split() == missing[tag].split():
+                kept.append(statement.strip())
+                del missing[tag]
+            else:
+                is_changed = True
+                if tag in missing:
+                    kept.append(f"{tag} = {missing.pop(tag)}")
+        if not is_changed:
+            lines.append(line)
             continue
-        match = _TAG_PATTERN.match(line)
-        if match and match.group(1).upper() == tag.upper():
-            return i
-    return None
 
+        # A comment after a single tag described the old value, so it goes too
+        comment = line[len(code):].strip() if len(statements) > 1 else ''
+        line = f"{' ; '.join(filter(None, kept))} {comment}".strip()
+        if line:
+            lines.append(line + '\n')
 
-def tag_line_count(lines, idx):
-    """Return the number of lines the tag at lines[idx] spans.
-
-    A line ending with a backslash continues on the next line, so the
-    continuation lines belong to the same tag.
-
-    Parameters
-    ----------
-    lines : list[str]
-    idx   : int — index of the tag line
-
-    Returns
-    -------
-    int
-    """
-    end = idx
-    while end < len(lines) - 1 and lines[end].rstrip().endswith('\\'):
-        end += 1
-    return end - idx + 1
-
-
-def set_tag(lines, tag, value):
-    """Insert or replace a 'TAG = value' line in an INCAR line list, in place.
-
-    An existing tag is replaced together with its continuation lines.
-
-    Parameters
-    ----------
-    lines : list[str] — modified in place
-    tag   : str
-    value : str
-    """
-    new_line = f"{tag} = {value}\n"
-    idx = find_tag_line(lines, tag)
-    if idx is not None:
-        lines[idx:idx + tag_line_count(lines, idx)] = [new_line]
-    else:
-        if lines and not lines[-1].endswith('\n'):
-            lines[-1] += '\n'
-        lines.append(new_line)
-
-
-def remove_tag(lines, tag):
-    """Remove a tag's line (and its continuation lines) from an INCAR line list, in place, if present.
-
-    Used for NUPDOWN, which fixes the total spin difference and conflicts
-    with a per-atom MAGMOM guess.
-
-    Parameters
-    ----------
-    lines : list[str] — modified in place
-    tag   : str
-    """
-    idx = find_tag_line(lines, tag)
-    if idx is not None:
-        del lines[idx:idx + tag_line_count(lines, idx)]
-
-
-def ensure_ispin(lines):
-    """Ensure ISPIN = 2 is set, overriding any other value (e.g. ISPIN = 1).
-
-    Parameters
-    ----------
-    lines : list[str] — current INCAR lines
-
-    Returns
-    -------
-    bool — True if 'ISPIN = 2' should be (re)written
-    """
-    idx = find_tag_line(lines, 'ISPIN')
-    if idx is not None:
-        value = lines[idx].split('=', 1)[1].strip()
-        current = value.split()[0] if value.split() else ''
-        if current == '2':
-            return False
-        return True
-
-    return True
-
-
-def write_INCAR(filepath, lines):
-    """Write INCAR lines to a file.
-
-    Parameters
-    ----------
-    filepath : str
-    lines    : list[str]
-    """
-    with open(filepath, 'w') as f:
-        f.writelines(lines)
+    return ''.join(lines + [f"{tag} = {value}\n" for tag, value in missing.items()])
 
 
 def main():
-    """Parse arguments, build the collinear MAGMOM tag from POSCAR composition, and overwrite INCAR in place."""
-
+    """Write MAGMOM and ISPIN = 2 to INCAR in place, or to a new INCAR from the template."""
     if '-h' in argv or '--help' in argv or len(argv) != 2:
         usage()
 
-    poscar_file = argv[1]
-    incar_file = "INCAR"
+    magmom = build_magmom(read_POSCAR(argv[1])["species"])
 
-    poscar = read_POSCAR(poscar_file)
-
-    # First-occurrence order avoids reordering atoms; MAGMOM must follow the
-    # exact atom order already present in the POSCAR file.
-    unique_elements = list(dict.fromkeys(poscar["species"]))
-    element_counts = Counter(poscar["species"])
-
-    magmom_values = build_default_magmom_values(unique_elements, element_counts)
-    magmom_string = build_magmom_string(poscar["species"], magmom_values)
-
-    if os.path.exists(incar_file):
-        lines = read_INCAR(incar_file)
-        remove_tag(lines, "NUPDOWN")
-        set_tag(lines, "MAGMOM", magmom_string)
-        if ensure_ispin(lines):
-            set_tag(lines, "ISPIN", "2")
+    if os.path.exists("INCAR"):
+        with open("INCAR", 'r') as f:
+            text = f.read()
+        noncollinear = re.search(r'(?:^|;)[ \t]*(LNONCOLLINEAR|LSORBIT)[ \t]*=[ \t]*\.?T',
+                                 re.sub('[#!].*', '', text), re.IGNORECASE | re.MULTILINE)
+        if noncollinear:
+            print(f"WARNING! {noncollinear.group(1).upper()} is on in INCAR: VASP needs 3 MAGMOM values per atom,")
+            print("         but this script writes only 1. Please correct MAGMOM before running VASP.")
+        # NUPDOWN fixes the total moment and conflicts with MAGMOM
+        text = set_tags(text, {"NUPDOWN": None, "MAGMOM": magmom, "ISPIN": "2"})
     else:
-        lines = default_INCAR_lines(magmom_string)
+        text = f"""ISMEAR = 0
+SIGMA = 0.05
+LWAVE = .FALSE.
+LCHARG = .FALSE.
+ISPIN = 2
+MAGMOM = {magmom}
+IBRION = 2
+NSW = 200
+NELMIN = 5
+EDIFF = 1E-5
+EDIFFG = -1E-2
+ENCUT = 520
+"""
 
-    write_INCAR(incar_file, lines)
+    with open("INCAR", 'w') as o:
+        o.write(text)
 
 
 if __name__ == "__main__":
