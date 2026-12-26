@@ -18,7 +18,6 @@ This script was developed by Thanasee Thanasarnsurapong.
 """)
     exit(0)
 
-
 _ELEMENT_SYMBOLS = [
     "H",  "He", "Li", "Be", "B",  "C",  "N",  "O",
     "F",  "Ne", "Na", "Mg", "Al", "Si", "P",  "S",
