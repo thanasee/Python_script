@@ -2,12 +2,8 @@
 
 from sys import argv, exit
 import os
+import re
 import numpy as np
-import yaml
-try:
-    from yaml import CLoader as Loader
-except ImportError:
-    from yaml import Loader
 
 
 def usage():
@@ -22,262 +18,83 @@ This script was developed by Thanasee Thanasarnsurapong.
     exit(0)
 
 
-def yaml_eigvecs_to_complex(modes):
+def stop(message):
+    """Print an error and exit."""
+    print(f"ERROR!\n{message}")
+    exit(1)
+
+
+def read_band(filepath):
+    """Split a phonopy band.yaml into text blocks, so that no number has to be written again.
+
+    Returns the header, the number of q-points of each path segment, and (text before the
+    bands, list of bands, blank lines) for every q-point.
     """
-    Convert eigenvectors from yaml [real, imag] format to complex ndarray.
+    if not os.path.exists(filepath):
+        stop(f"File: {filepath} does not exist.")
+    with open(filepath, 'r') as f:
+        header, *blocks = re.split(r'^(?=- q-position:)', f.read(), flags=re.MULTILINE)
 
-    Phonopy stores eigenvectors in yaml as a nested list of shape
-    (n_atoms, 3, 2) where the last axis is [real, imag]. This function
-    converts them to the complex ndarray of shape (3*n_atoms,) used
-    internally by Phonopy's band connection algorithm.
+    segments = re.search(r'^segment_nqpoint:\n((?:- *\d+ *\n)+)', header, re.MULTILINE)
+    if segments is None:
+        stop("band.yaml does not contain segment information.")
+    segments = [int(x) for x in re.findall(r'\d+', segments[1])]
 
-    Parameters
-    ----------
-    modes : list of shape (n_modes, n_atoms, 3, 2)
-        Eigenvectors for all modes at one q-point from band.yaml.
+    qpoints = []
+    for block in blocks:
+        text = block.rstrip('\n')
+        start, *bands = re.split(r'^(?=  - #)', text + '\n', flags=re.MULTILINE)
+        qpoints.append((start, bands, block[len(text) + 1:]))
+    # Every q-point has the same number of bands, and every band the same number of lines
+    shapes = {(len(bands), band.count('\n')) for _, bands, _ in qpoints for band in bands or [""]}
+    if sum(segments) != len(qpoints) or len(shapes) != 1 or not qpoints[0][1]:
+        stop("band.yaml is cut off or not in the format of phonopy.")
+    if "eigenvector:" not in qpoints[0][1][0]:
+        stop("band.yaml does not contain eigenvectors.\nRun phonopy with --eigenvectors.")
+    return header, segments, qpoints
 
-    Returns
-    -------
-    eigvecs : np.ndarray of shape (3*n_atoms, n_modes), complex
-        Complex eigenvector matrix matching Phonopy's internal format.
+
+def read_eigenvectors(bands):
+    """Return the complex eigenvectors of one q-point, one column per band."""
+    parts = [re.findall(r'^ +- \[ *(\S+?), *(\S+) *\]$', band, re.MULTILINE) for band in bands]
+    values = np.array(parts, dtype=float)
+    return (values[:, :, 0] + 1j * values[:, :, 1]).T
+
+
+def connect_bands(previous, current):
+    """Return the band of the current q-point that continues each band of the previous one.
+
+    As in phonopy, each band in turn takes the largest eigenvector overlap that is left.
     """
-    n_modes = len(modes)
-    n_atoms = len(modes[0])
-    n_dim   = 3 * n_atoms
-
-    eigvecs = np.zeros((n_dim, n_modes), dtype=complex)
-
-    for k, mode in enumerate(modes):
-        idx = 0
-        for atom in mode:
-            for comp in atom:
-                eigvecs[idx, k] = complex(comp[0], comp[1])
-                idx += 1
-
-    return eigvecs
-
-
-def estimate_band_connection(prev_eigvecs, eigvecs, prev_band_order):
-    """
-    Connect neighboring q-points by eigenvector similarity.
-
-    Replicates Phonopy's internal ``estimate_band_connection`` function
-    (phonopy/phonon/band_structure.py) exactly, using the same greedy
-    algorithm and overlap metric.
-
-    Parameters
-    ----------
-    prev_eigvecs : np.ndarray of shape (3*n_atoms, n_modes), complex
-        Eigenvector matrix at the previous q-point (already reordered).
-    eigvecs : np.ndarray of shape (3*n_atoms, n_modes), complex
-        Eigenvector matrix at the current q-point (raw order).
-    prev_band_order : list of int
-        Current global band ordering accumulated from previous steps.
-
-    Returns
-    -------
-    band_order : list of int
-        Updated global band ordering for the current segment.
-    """
-    metric = np.abs(np.dot(prev_eigvecs.conjugate().T, eigvecs))
-
-    connection_order = []
-
-    for overlaps in metric:
-        maxval    = 0
-        maxindex  = 0
-
-        for i in reversed(range(len(metric))):
-            val = overlaps[i]
-
-            if i in connection_order:
-                continue
-
-            if val > maxval:
-                maxval   = val
-                maxindex = i
-
-        connection_order.append(maxindex)
-
-    band_order = [connection_order[x] for x in prev_band_order]
-
-    return band_order
-
-
-def reorder_band_structure(data):
-    """
-    Reconnect phonon branches across path segments.
-
-    Assumes Phonopy already performed band connection within each segment.
-    Applies the same greedy eigenvector overlap algorithm across segment
-    boundaries to ensure globally consistent branch labeling.
-
-    Parameters
-    ----------
-    data : dict
-        Parsed band.yaml dictionary.
-
-    Returns
-    -------
-    ordered_bands : list of length n_qpoints
-        Reordered band dicts for all q-points.
-    """
-    all_bands = [pt['band'] for pt in data['phonon']]
-    all_modes = [[b['eigenvector'] for b in pt['band']] for pt in data['phonon']]
-
-    segment_nqpoint = data['segment_nqpoint']
-    cumulative = [0] + list(np.cumsum(segment_nqpoint))
-
-    n_bands    = len(all_bands[0])
-    band_order = list(range(n_bands))
-
-    ordered_bands = [list(qp) for qp in all_bands]
-
-    for s in range(1, len(segment_nqpoint)):
-
-        prev_end   = cumulative[s] - 1
-        curr_start = cumulative[s]
-        curr_end   = cumulative[s + 1]
-
-        # Convert boundary eigenvectors to complex ndarray (Phonopy format)
-        prev_eigvecs = yaml_eigvecs_to_complex(all_modes[prev_end])
-        curr_eigvecs = yaml_eigvecs_to_complex(all_modes[curr_start])
-
-        band_order = estimate_band_connection(
-            prev_eigvecs,
-            curr_eigvecs,
-            band_order
-        )
-
-        # Apply permutation to entire segment
-        for q in range(curr_start, curr_end):
-            ordered_bands[q] = [ordered_bands[q][i] for i in band_order]
-
-    return ordered_bands
-
-
-def write_band_yaml(output, data, ordered_bands):
-    """
-    Write reordered band structure to a yaml file matching Phonopy format exactly.
-
-    Parameters
-    ----------
-    data : dict
-        Original band.yaml data dictionary.
-    ordered_bands : list
-        Reordered band data for each q-point.
-    output : str
-        Output file path.
-    """
-    def vec3_recip(vec, comment):
-        inner = ','.join(f'{v:13.8f}' for v in vec)
-        return f'- [{inner} ] # {comment}'
-
-    def vec3_lattice(vec, comment):
-        inner = ','.join(f'{v:22.15f}' for v in vec)
-        return f'- [{inner} ] # {comment}'
-
-    def vec3_coords(vec):
-        inner = ','.join(f'{v:19.15f}' for v in vec)
-        return f'[{inner} ]'
-
-    def vec3_qpos(vec):
-        inner = ','.join(f'{v:13.7f}' for v in vec)
-        return f'[{inner} ]'
-
-    def fmt_evec_comp(comp):
-        return f'[ {comp[0]:18.14f},{comp[1]:18.14f} ]'
-
-    lines = []
-
-    # Keys are written in input order; keys without a dedicated format
-    # (e.g. calculator, length_unit) are passed through via yaml.dump
-    for key, value in data.items():
-        if key == 'phonon':
-            continue
-        elif key in ('nqpoint', 'npath', 'natom'):
-            lines.append(f'{key}: {value}')
-        elif key == 'segment_nqpoint':
-            lines.append('segment_nqpoint:')
-            for nq in value:
-                lines.append(f'- {nq}')
-        elif key == 'labels':
-            lines.append('labels:')
-            for start, end in value:
-                lines.append(f"- [ '{start}', '{end}' ]")
-        elif key == 'reciprocal_lattice':
-            lines.append('reciprocal_lattice:')
-            for vec, label in zip(value, ['a*', 'b*', 'c*']):
-                lines.append(vec3_recip(vec, label))
-        elif key == 'lattice':
-            lines.append('lattice:')
-            for vec, label in zip(value, ['a', 'b', 'c']):
-                lines.append(vec3_lattice(vec, label))
-        elif key == 'points':
-            lines.append('points:')
-            for i, pt in enumerate(value):
-                lines.append(f'- symbol: {pt["symbol"]} # {i + 1}')
-                lines.append(f'  coordinates: {vec3_coords(pt["coordinates"])}')
-                lines.append(f'  mass: {pt["mass"]:.6f}')
-        else:
-            lines.append(yaml.dump({key: value}, default_flow_style=False,
-                                   sort_keys=False).rstrip('\n'))
-
-    lines.append('')
-    lines.append('phonon:')
-
-    for pt, band_data in zip(data['phonon'], ordered_bands):
-        lines.append(f'- q-position: {vec3_qpos(pt["q-position"])}')
-        lines.append(f'  distance: {pt["distance"]:12.7f}')
-        if 'label' in pt:
-            lines.append(f'  label: {pt["label"]}')
-        lines.append('  band:')
-        for b_idx, band in enumerate(band_data):
-            lines.append(f'  - # {b_idx + 1}')
-            lines.append(f'    frequency: {band["frequency"]:16.10f}')
-            if 'group_velocity' in band:
-                inner = ','.join(f'{v:14.7f}' for v in band['group_velocity'])
-                lines.append(f'    group_velocity: [{inner} ]')
-            lines.append('    eigenvector:')
-            for a_idx, atom_evec in enumerate(band['eigenvector']):
-                lines.append(f'    - # atom {a_idx + 1}')
-                for comp in atom_evec:
-                    lines.append(f'      - {fmt_evec_comp(comp)}')
-
-    lines.append('')
-
-    with open(output, 'w') as f:
-        f.write('\n'.join(lines) + '\n')
+    overlaps = np.abs(np.dot(previous.conj().T, current))
+    order = []
+    for row in overlaps:
+        row[order] = -1
+        order.append(len(row) - 1 - int(np.argmax(row[::-1])))
+    return order
 
 
 def main():
-    """Read input, reorder bands across segments, and write output."""
+    """Reconnect the bands at every segment boundary and write the new band.yaml."""
     if '-h' in argv or '--help' in argv or len(argv) != 3:
         usage()
 
-    filepath = argv[1]
-    output   = argv[2]
-
-    if not os.path.exists(filepath):
-        print(f"ERROR!\nFile: {filepath} does not exist.")
-        exit(1)
-
-    with open(filepath, 'r') as f:
-        data = yaml.load(f, Loader=Loader)
-
-    if 'segment_nqpoint' not in data:
-        print("ERROR!")
-        print("band.yaml does not contain segment information.")
-        exit(1)
-
-    if 'eigenvector' not in data['phonon'][0]['band'][0]:
-        print("ERROR!")
-        print("band.yaml does not contain eigenvectors.")
-        print("Run phonopy with --eigenvectors.")
-        exit(1)
-
-    ordered_bands = reorder_band_structure(data)
-    write_band_yaml(output, data, ordered_bands)
+    header, segments, qpoints = read_band(argv[1])
+    order = list(range(len(qpoints[0][1])))
+    with open(argv[2], 'w') as o:
+        o.write(header)
+        first = 0
+        for n in segments:
+            # Phonopy has already connected the bands inside a segment
+            if first > 0:
+                connection = connect_bands(read_eigenvectors(qpoints[first - 1][1]), read_eigenvectors(qpoints[first][1]))
+                order = [connection[i] for i in order]
+            for start, bands, blank in qpoints[first:first + n]:
+                o.write(start)
+                for number, i in enumerate(order, start=1):
+                    o.write(re.sub(r'\d+', str(number), bands[i], count=1))
+                o.write(blank)
+            first += n
 
 
 if __name__ == "__main__":
