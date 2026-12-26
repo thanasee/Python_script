@@ -2,7 +2,6 @@
 
 from sys import argv, exit
 import os
-import numpy as np
 
 
 def usage():
@@ -18,118 +17,65 @@ This script was developed by Thanasee Thanasarnsurapong.
     exit(0)
 
 
-def read_files(input_file):
-    """
-    Check if the input file exists and read all lines.
+# Keyword in ML_LOGFILE: title of the output file, and the name and unit of each column
+TABLES = {
+    "BEEF": ("The Bayesian error estimations", (("bee_energy", "eV atom^-1"), ("bee_max_force", "eV Angst^-1"),
+                                                ("bee_ave_force", "eV Angst^-1"), ("threshold", "eV Angst^-1"),
+                                                ("bee_max_stress", "kB"), ("bee_ave_stress", "kB"))),
+    "ERR":  ("The Root mean square errors", (("rmse_energy", "eV atom^-1"), ("rmse_force", "eV Angst^-1"),
+                                             ("rmse_stress", "kB"))),
+}
 
-    Parameters
-    ----------
-    input_file : str
-        Path to the ML_LOGFILE.
 
-    Returns
-    -------
-    list of str
-        All lines read from the input file.
-    """
-    if not os.path.exists(input_file):
-        print(f"ERROR!\nFile: {input_file} does not exist.")
+def read_LOGFILE(filepath):
+    """Return the rows (step, then the values) of each keyword, and the number of broken lines."""
+    if not os.path.exists(filepath):
+        print(f"ERROR!\nFile: {filepath} does not exist.")
         exit(1)
-    with open(input_file, 'r') as f:
-        return f.readlines()
 
-
-def parse_lines(log_lines, keyword):
-    """
-    Extract data rows from log lines where the first token matches the given keyword.
-
-    Parameters
-    ----------
-    log_lines : list of str
-        All lines read from the ML_LOGFILE.
-    keyword : str
-        The keyword to match at the start of each line (e.g. 'BEEF' or 'ERR').
-
-    Returns
-    -------
-    numpy.ndarray
-        2D array of string values extracted from matched lines, excluding the keyword token.
-    """
-    data = np.array([
-        line.split()[1:] for line in log_lines
-        if line.split() and line.split()[0] == keyword
-    ])
-    if len(data) == 0:
-        print(f"ERROR! No {keyword} data found. Is this a valid ML_LOGFILE?")
-        exit(1)
-    return data
-
-
-def write_beef(beef_lines, filename="BEEF.dat"):
-    """
-    Write Bayesian Error Estimation in Forces (BEEF) data to an output file.
-    Columns: nstep, bee_energy, bee_max_force, bee_ave_force,
-             threshold, bee_max_stress, bee_ave_stress.
-
-    Parameters
-    ----------
-    beef_lines : numpy.ndarray
-        Parsed BEEF data rows from parse_lines().
-    filename : str, optional
-        Output filename (default: 'BEEF.dat').
-    """
-    with open(filename, 'w') as o:
-        o.write("# The Bayesian error estimations\n")
-        o.write("# bee_energy (eV atom^-1)\n")
-        o.write("# bee_max_force (eV Angst^-1)\n")
-        o.write("# bee_ave_force (eV Angst^-1)\n")
-        o.write("# threshold (eV Angst^-1)\n")
-        o.write("# bee_max_stress (kB)\n")
-        o.write("# bee_ave_stress (kB)\n")
-        o.write("\n")
-        o.write("# nstep   bee_energy       bee_max_force    bee_ave_force    threshold        bee_max_stress   bee_ave_stress\n")
-        for line in beef_lines:
-            o.write(f"  {int(line[0]):>5.0f}   {float(line[1]):>14.8E}   {float(line[2]):>14.8E}   {float(line[3]):>14.8E}   "
-                    f"{float(line[4]):>14.8E}   {float(line[5]):>14.8E}   {float(line[6]):>14.8E}\n")
-
-
-def write_err(err_lines, filename="ERR.dat"):
-    """
-    Write Root Mean Square Error (RMSE) data to an output file.
-    Columns: nstep, rmse_energy, rmse_force, rmse_stress.
-
-    Parameters
-    ----------
-    err_lines : numpy.ndarray
-        Parsed ERR data rows from parse_lines().
-    filename : str, optional
-        Output filename (default: 'ERR.dat').
-    """
-    with open(filename, 'w') as o:
-        o.write("# The Root mean square errors\n")
-        o.write("# rmse_energy (eV atom^-1)\n")
-        o.write("# rmse_force (eV Angst^-1)\n")
-        o.write("# rmse_stress (kB)\n")
-        o.write("\n")
-        o.write("# nstep   rmse_energy      rmse_force       rmse_stress\n")
-        for line in err_lines:
-            o.write(f"  {int(line[0]):>5.0f}   {float(line[1]):>14.8E}   {float(line[2]):>14.8E}   {float(line[3]):>14.8E}\n")
+    rows, broken = {keyword: [] for keyword in TABLES}, 0
+    with open(filepath, 'r') as f:
+        for line in f:
+            keyword, *words = line.split() or [""]
+            if keyword not in TABLES:
+                continue
+            n = len(TABLES[keyword][1])
+            try:
+                row = (int(words[0]), *map(float, words[1:n + 1]))
+            except (IndexError, ValueError):
+                row = ()
+            if len(row) == n + 1:
+                rows[keyword].append(row)
+            else:
+                broken += 1
+    return rows, broken
 
 
 def main():
-    """
-    Parses arguments, reads the ML_LOGFILE, extracts BEEF and ERR data, and writes output files.
-    """
+    """Write the BEEF and ERR lines of ML_LOGFILE to BEEF.dat and ERR.dat."""
     if '-h' in argv or '--help' in argv or len(argv) != 2:
         usage()
 
-    input_file = argv[1]
-    lines      = read_files(input_file)
-    beef_lines = parse_lines(lines, 'BEEF')
-    err_lines  = parse_lines(lines, 'ERR')
-    write_beef(beef_lines)
-    write_err(err_lines)
-    print("Done! Output written to BEEF.dat and ERR.dat")
+    rows, broken = read_LOGFILE(argv[1])
+    if not any(rows.values()):
+        print("ERROR! No BEEF or ERR data found. Is this a valid ML_LOGFILE?")
+        exit(1)
+    if broken:
+        print(f"WARNING! {broken} incomplete line(s) skipped (job still running, or the file is cut off).")
+
+    written = []
+    for keyword, (title, columns) in TABLES.items():
+        if not rows[keyword]:
+            print(f"WARNING! No {keyword} data found. {keyword}.dat is not written.")
+            continue
+        written.append(f"{keyword}.dat")
+        with open(written[-1], 'w') as o:
+            o.write(f"# {title}\n")
+            o.writelines(f"# {name} ({unit})\n" for name, unit in columns)
+            o.write("\n# nstep   " + "".join(f"{name:<17}" for name, _ in columns).rstrip() + "\n")
+            for step, *values in rows[keyword]:
+                o.write(f"  {step:>5d}   " + "   ".join(f"{value:>14.8E}" for value in values) + "\n")
+    print(f"Done! Output written to {' and '.join(written)}")
 
 
 if __name__ == '__main__':
