@@ -18,7 +18,7 @@ the same cell. All three must share the same grid dimensions.
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(0 if '-h' in argv or '--help' in argv else 1)
 
 
 _ELEMENT_SYMBOLS = [
@@ -147,22 +147,21 @@ def read_CHGCAR(filepath):
     n_values = np.prod(ngrid)
     blocks = re.split(rf'\n *{size[1]} *\n', text[size.start():])[1:]
     # PAW occupancies follow the grid in a CHGCAR; without them, only magnetic moments can follow
-    values = blocks[0].split('augmentation')[0].split()
+    try:
+        values = np.fromstring(blocks[0].split('augmentation')[0], sep=' ')
+    except ValueError as err:
+        print(f"ERROR!\n{filepath} cannot be read ({err}).")
+        exit(1)
     if not 0 <= len(values) - n_values <= 3 * chgcar["total_atoms"]:
         print(f"ERROR! Grid block declared {n_values} values "
               f"(NGXF*NGYF*NGZF = {ngrid}) but {len(values)} were read.")
-        exit(1)
-    try:
-        grid = np.array(values[:n_values], dtype=float).reshape(ngrid, order='F')
-    except ValueError as err:
-        print(f"ERROR!\n{filepath} cannot be read ({err}).")
         exit(1)
 
     print(f"Read {filepath}: grid {ngrid}, {chgcar['total_atoms']} atoms")
     if len(blocks) > 1:
         kind = "spin-polarized (ISPIN = 2)" if len(blocks) == 2 else "non-collinear"
         print(f"REMIND! {filepath} is {kind}; only the total density (first block) is used.")
-    return {**chgcar, "grid": grid}
+    return {**chgcar, "grid": values[:n_values].reshape(ngrid, order='F')}
 
 
 def write_CHGCAR(filepath, chgcar, *grids):

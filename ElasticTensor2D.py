@@ -7,7 +7,7 @@ import numpy as np
 
 
 def usage():
-    """Print usage information and exit with the given status."""
+    """Print usage information and exit."""
     print("""
 Usage: ElasticTensor2D.py <mode> [structure file]
 
@@ -24,7 +24,7 @@ Method:
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(0 if '-h' in argv or '--help' in argv else 1)
 
 
 # Strain sets: xx, yy and engineering xy strain for a strain of 1
@@ -197,64 +197,10 @@ def write_POSCAR(filepath, poscar, direct=True):
             o.write("Selective dynamics\n")
         o.write("Direct\n" if direct else "Cartesian\n")
         for i, (position, label) in enumerate(zip(positions, labels)):
-            o.write("".join(f"{x:20.16f}" for x in position))
+            o.write("".join(f"{x:20.16f}" if -10 < x < 100 else f" {x:20.16f}" for x in position))
             if poscar["selective_dynamics"]:
                 o.write("".join(f"   {flag}" for flag in poscar["flags"][i]))
             o.write(f"   {label:>6s}\n")
-
-
-def select_index(total_atoms, species, prompt=None, allow_all=True):
-    """Ask for atoms by element symbol, index or range; return their 0-based indexes.
-
-    The question is repeated on invalid or empty input. Duplicates are removed.
-    """
-    print(prompt or f"""
-Input element-symbol and/or atom-indexes to choose ({1:>3} to {total_atoms:>3})
-(Free-format input, e.g., 1 3 1-4 C H all)""")
-    while True:
-        selected_atoms, error = [], None
-        for select in input().split():
-            if 'all' in select:
-                selected_atoms.extend(range(total_atoms))
-                if not allow_all:
-                    error = "ERROR! Cannot use 'all' in this session. TRY AGAIN!"
-                break
-            if select.isnumeric() or '-' in select:
-                try:
-                    start, end = sorted(int(x) for x in (select.split('-') if '-' in select else [select] * 2))
-                    selected_atoms.extend(range(start - 1, end))
-                except ValueError:
-                    error = f"  ERROR! '{select}' is not a valid index or range. TRY AGAIN!"
-                    break
-            elif select in species:
-                selected_atoms.extend(i for i, symbol in enumerate(species) if symbol == select)
-            else:
-                error = f"  ERROR! '{select}' is not a species in this structure. TRY AGAIN!"
-                break
-
-        selected_atoms = list(dict.fromkeys(selected_atoms))
-        if error is None and not selected_atoms:
-            error = "ERROR! No atoms selected! TRY AGAIN!"
-        elif error is None and not all(0 <= i < total_atoms for i in selected_atoms):
-            error = "ERROR! Wrong input atom-indexes! TRY AGAIN!"
-        if error is None:
-            return selected_atoms
-        print(error)
-
-
-def unwrap(positions_direct):
-    """Return the atoms in one piece, not cut by the cell boundary (fractional).
-
-    Along each axis the largest gap between atoms is taken as the empty space.
-    The first atom keeps its coordinates.
-    """
-    frac = positions_direct % 1.0
-    order = np.sort(frac, axis=0)
-    gaps = np.diff(order, axis=0, append=order[:1] + 1.0)
-    bottom = order[(np.argmax(gaps, axis=0) + 1) % len(order), range(3)]
-    unwrapped = (frac - bottom) % 1.0
-
-    return positions_direct[0] + (unwrapped - unwrapped[0])
 
 
 def get_2d_lattice_type(lattice_matrix, length_tol=1e-4, angle_tol=1e-2):

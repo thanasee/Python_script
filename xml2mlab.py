@@ -19,7 +19,7 @@ Multiple files are concatenated into a single ML_AB output file.
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(0 if '-h' in argv or '--help' in argv else 1)
 
 
 def scan_vasprun(xml_path):
@@ -114,7 +114,7 @@ def ask_steps(files):
             return skip, stride, total
         if answer == 'n':
             print("Aborted.")
-            exit(0)
+            exit(1)
 
 
 def iter_calculations(xml_path):

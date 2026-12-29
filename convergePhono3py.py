@@ -2,6 +2,7 @@
 
 from sys import argv, exit
 import os
+import re
 import readline
 import numpy as np
 import h5py as h5
@@ -14,10 +15,11 @@ Usage: convergePhono3py.py
 
 This script collects the lattice thermal conductivity vs q-mesh at one temperature
 from the phono3py kappa-m*.hdf5 files in the current directory.
+If a file name has sigma (--sigma, e.g. kappa-m777-s0.1.hdf5), it is added as the last column.
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(0 if '-h' in argv or '--help' in argv else 1)
 
 
 _ELEMENT_SYMBOLS = [
@@ -45,16 +47,17 @@ VDW_RADIUS = {
     'Al': 2.25, 'Si': 2.19, 'P':  1.90, 'S':  1.89, 'Cl': 1.82, 'Ar': 1.83,
     'K':  2.73, 'Ca': 2.62, 'Sc': 2.58, 'Ti': 2.46, 'V':  2.42, 'Cr': 2.45,
     'Mn': 2.45, 'Fe': 2.44, 'Co': 2.40, 'Ni': 2.40, 'Cu': 2.38, 'Zn': 2.39,
-    'Ga': 2.32, 'Ge': 2.29, 'As': 1.88, 'Se': 1.82, 'Br': 1.86, 'Kr': 1.95,
+    'Ga': 2.32, 'Ge': 2.29, 'As': 1.88, 'Se': 1.82, 'Br': 1.86, 'Kr': 2.25,
     'Rb': 3.21, 'Sr': 2.84, 'Y':  2.75, 'Zr': 2.52, 'Nb': 2.56, 'Mo': 2.45,
     'Tc': 2.44, 'Ru': 2.46, 'Rh': 2.44, 'Pd': 2.15, 'Ag': 2.53, 'Cd': 2.49,
     'In': 2.43, 'Sn': 2.42, 'Sb': 2.47, 'Te': 1.99, 'I':  2.04, 'Xe': 2.06,
     'Cs': 3.48, 'Ba': 3.03, 'La': 2.98, 'Ce': 2.88, 'Pr': 2.92, 'Nd': 2.95,
-    'Pm': 2.90, 'Sm': 2.87, 'Eu': 2.83, 'Gd': 2.79, 'Tb': 2.87, 'Dy': 2.81,
-    'Ho': 2.76, 'Er': 2.75, 'Tm': 2.73, 'Yb': 2.76, 'Lu': 2.68, 'Hf': 2.63,
-    'Ta': 2.53, 'W':  2.57, 'Re': 2.49, 'Os': 2.48, 'Ir': 2.41, 'Pt': 2.29,
-    'Au': 2.32, 'Hg': 2.45, 'Tl': 2.47, 'Pb': 2.60, 'Bi': 2.54, 'Po': 2.80,
-    'At': 2.93, 'Rn': 2.02,
+    'Sm': 2.90, 'Eu': 2.87, 'Gd': 2.83, 'Tb': 2.79, 'Dy': 2.87, 'Ho': 2.81,
+    'Er': 2.83, 'Tm': 2.79, 'Yb': 2.80, 'Lu': 2.74, 'Hf': 2.63, 'Ta': 2.53,
+    'W':  2.57, 'Re': 2.49, 'Os': 2.48, 'Ir': 2.41, 'Pt': 2.29, 'Au': 2.32,
+    'Hg': 2.45, 'Tl': 2.47, 'Pb': 2.60, 'Bi': 2.54, 'Ac': 2.80, 'Th': 2.93,
+    'Pa': 2.88, 'U':  2.71, 'Np': 2.82, 'Pu': 2.81, 'Am': 2.83, 'Cm': 3.05,
+    'Cf': 3.05,
 }
 
 
@@ -164,6 +167,8 @@ def unwrap(positions_direct):
 
 def vdw_radii(species):
     """Return the Alvarez vdW radius of each atom in Å (2.00 with a REMIND if not tabulated)."""
+    # The fractional H of VASP (H.25 to H1.75) has the radius of H
+    species = [element.rstrip('.0123456789') for element in species]
     for element in dict.fromkeys(species):
         if element not in VDW_RADIUS:
             print(f"REMIND! No Alvarez vdW radius for {element}. Using 2.00 Angstrom.")
@@ -301,10 +306,10 @@ KAPPA_KEYS = ("kappa", "kappa_RTA", "kappa_intra", "kappa_inter", "kappa_intra_e
 
 
 def read_kappa_files():
-    """Return the data of all kappa-m*.hdf5 files, sorted by the number of q-points.
+    """Return the data of all kappa-m*.hdf5 files, sorted by sigma and the number of q-points.
 
-    The digits in the file names are not used: kappa-m24241 (24x24x1) has more q-points
-    than kappa-m30181 (30x18x1).
+    Sigma (-s0.1) and its cutoff (-sd3) are read from the file names; 0 = not in the name.
+    The mesh digits are not used: kappa-m24241 (24x24x1) has more q-points than kappa-m30181 (30x18x1).
     """
     files = []
     for filename in sorted(f for f in os.listdir() if f.startswith("kappa-m") and f.endswith(".hdf5")):
@@ -319,12 +324,14 @@ def read_kappa_files():
             print(f"WARNING! '{missing[0]}' does not exist in {filename}. It is skipped.")
             continue
         data["mesh"] = tuple(int(x) for x in np.ravel(data["mesh"])[:3])
+        data["smearing"] = tuple(float(m[1]) if (m := re.search(rf'-{name}(\d+(?:\.\d+)?)', filename)) else 0.0
+                                 for name in ('s', 'sd'))
         files.append({**data, "filename": filename})
 
     if not files:
         print("ERROR! kappa hdf5 files are not found.")
         exit(1)
-    return sorted(files, key=lambda data: (np.prod(data["mesh"]), data["mesh"]))
+    return sorted(files, key=lambda data: (data["smearing"], np.prod(data["mesh"]), data["mesh"]))
 
 
 def choose_temperature(temperature, filename):
@@ -366,13 +373,23 @@ def main():
         print(notes[-1])
 
     title = "# Thermal conductivity(W/m-K) vs Q-Mesh\n"
-    header = "#  Q_x   Q_y   Q_z        xx          yy          zz          yz          xz          xy\n"
+    header = "#  Q_x   Q_y   Q_z        xx          yy          zz          yz          xz          xy"
+    # Sigma and its cutoff get a column only if they are in a file name
+    n_smearing = max(2 if data["smearing"][1] else 1 if data["smearing"][0] else 0 for data in files)
+    if n_smearing:
+        header += "    Sigma(THz)" + "      Cutoff" * (n_smearing - 1)
+        notes.append("Sigma = 0: tetrahedron method" + "; Cutoff in units of sigma, 0 = no cutoff" * (n_smearing - 1))
+    header += "\n"
     for key in KAPPA_KEYS:
-        rows = ""
+        rows, last = "", None
         for data in files:
             if key in data:
                 kappa = np.where(np.abs(data[key]) < 1e-12, 0.0, data[key])[data["index"], :6] * factor
-                rows += " %5d %5d %5d" % data["mesh"] + "".join(f"  {k:>10.3f}" for k in kappa) + "\n"
+                # A blank line starts a new curve for each sigma
+                rows += "\n" * (last not in (None, data["smearing"])) + " %5d %5d %5d" % data["mesh"]
+                rows += "".join(f"  {k:>10.3f}" for k in kappa)
+                rows += "".join(f"  {x:>10g}" for x in data["smearing"][:n_smearing]) + "\n"
+                last = data["smearing"]
         if not rows:
             continue
         filename = key.capitalize().replace("rta", "RTA") + "VsMesh.dat"

@@ -14,7 +14,7 @@ COMPLEX = re.compile(r'([-+]?\d+\.\d+(?:[eE][-+]?\d+)?)\s*([-+]\d+\.\d+(?:[eE][-
 
 
 def usage():
-    """Print usage information and exit with the given status."""
+    """Print usage information and exit."""
     print("""
 Usage: vaspVibration.py <POSCAR input> <input file> [scaling factor]
        vaspVibration.py <vaspout.h5> [scaling factor]
@@ -27,7 +27,7 @@ With vaspout.h5 the primitive cell is read from the file, so no POSCAR is needed
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(0 if '-h' in argv or '--help' in argv else 1)
 
 
 def read_text(filepath):

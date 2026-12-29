@@ -17,11 +17,12 @@ for extending a structure file from a unit cell to a supercell.
 The expansion matrix can be specified as:
   3 components  ->  diagonal matrix  S_xx S_yy S_zz
   9 components  ->  full 3×3 matrix  S_xx S_xy S_xz  S_yx S_yy S_yz  S_zx S_zy S_zz
+If the supercell is not aligned, the script asks whether to rotate it (a along x, b in the xy plane).
  
 This script was inspired by Jiraroj T-Thienprasert
 and developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(0 if '-h' in argv or '--help' in argv else 1)
 
 
 _ELEMENT_SYMBOLS = [
@@ -181,7 +182,7 @@ def write_POSCAR(filepath, poscar, direct=True):
             o.write("Selective dynamics\n")
         o.write("Direct\n" if direct else "Cartesian\n")
         for i, (position, label) in enumerate(zip(positions, labels)):
-            o.write("".join(f"{x:20.16f}" for x in position))
+            o.write("".join(f"{x:20.16f}" if -10 < x < 100 else f" {x:20.16f}" for x in position))
             if poscar["selective_dynamics"]:
                 o.write("".join(f"   {flag}" for flag in poscar["flags"][i]))
             o.write(f"   {label:>6s}\n")
@@ -269,6 +270,40 @@ def build_supercell(poscar, expansion_matrix, replicas):
             "flags":               np.repeat(poscar["flags"], replicas, axis=0) if poscar["selective_dynamics"] else None}
 
 
+def align_lattice(lattice_matrix):
+    """Ask whether to rotate the lattice so that a is along x and b in the xy plane; return the lattice.
+
+    The new lattice is the Cholesky factor of the metric tensor: a pure rotation with c towards +z,
+    so the handedness and the fractional coordinates stay. Nothing is asked if it is aligned.
+    """
+    a, b = lattice_matrix[:2]
+    tilt = np.hypot(a[1], a[2])
+    is_along_x, is_in_plane = a[0] > 0 and tilt < 1e-4, abs(b[2]) < 1e-4
+    if is_along_x and is_in_plane:
+        return lattice_matrix
+
+    print("")
+    if not is_along_x:
+        print(f"The first lattice vector is {np.degrees(np.arctan2(tilt, a[0])):.3f}° away from the x axis.")
+    if not is_in_plane:
+        print(f"The second lattice vector is {np.degrees(np.arctan2(abs(b[2]), np.hypot(b[0], b[1]))):.3f}° out of the xy plane.")
+    try:
+        while not (answer := input("Rotate the lattice so that a is along x and b is in the xy plane? (Y/N): ")
+                   .strip().upper()).startswith(('Y', 'N')):
+            print("ERROR! Input must be Y or N!")
+    except EOFError:
+        print("\nREMIND! No answer was given. The lattice is not rotated.")
+        return lattice_matrix
+    if answer.startswith('N'):
+        return lattice_matrix
+
+    rotated = np.linalg.cholesky(lattice_matrix @ lattice_matrix.T) * [1, np.sign(np.linalg.det(lattice_matrix)), 1]
+    rotated[np.abs(rotated) < 1e-10] = 0.0
+    print("REMIND! The lattice was rotated. Cartesian tensors and directions of the unit cell\n"
+          "        (e.g. BORN, elastic tensor, strain) do not fit this supercell.")
+    return rotated
+
+
 def main():
     """Read the unit cell, build the supercell, and write the output with a summary."""
     if '-h' in argv or '--help' in argv or len(argv) != 3:
@@ -277,6 +312,8 @@ def main():
     unitcell = read_POSCAR(argv[1])
     expansion_matrix, replicas = build_expansion()
     supercell = mapping_elements(build_supercell(unitcell, expansion_matrix, replicas))
+    supercell["lattice_matrix"] = align_lattice(supercell["lattice_matrix"])
+    supercell["positions_cartesian"] = supercell["positions_direct"] @ supercell["lattice_matrix"]
     write_POSCAR(argv[2], supercell)
 
     print(f"\nSupercell written to: {argv[2]}")

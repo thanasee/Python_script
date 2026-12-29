@@ -25,13 +25,14 @@ Outputs:
     exts.dat       Extrema (transition states / minima) along the MEP
     extsss.dat     Extrema, SSNEB-normalised (SSNEB mode only)
     nebef.dat      Image-by-image force and energy table
+    nebefs.dat     Force, stress, volume, magnetization and energy table (SSNEB mode only)
     movie          Concatenated POSCAR-format movie (from CONTCARs)
     movie.xyz      Concatenated XYZ movie
     <img>/fe.dat   Per-image force/energy convergence history
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(0 if '-h' in argv or '--help' in argv else 1)
 
 
 _ELEMENT_SYMBOLS = [
@@ -160,67 +161,55 @@ def write_POSCAR(filepath, poscar, direct=True):
             o.write("Selective dynamics\n")
         o.write("Direct\n" if direct else "Cartesian\n")
         for i, (position, label) in enumerate(zip(positions, labels)):
-            o.write("".join(f"{x:20.16f}" for x in position))
+            o.write("".join(f"{x:20.16f}" if -10 < x < 100 else f" {x:20.16f}" for x in position))
             if poscar["selective_dynamics"]:
                 o.write("".join(f"   {flag}" for flag in poscar["flags"][i]))
             o.write(f"   {label:>6s}\n")
 
 
-def select_index(total_atoms, species, prompt=None, allow_all=True):
-    """Ask for atoms by element symbol, index or range; return their 0-based indexes.
+def read_forces(text, title, total_atoms):
+    """Return all complete force tables (eV/Å) with this title; the forces are the last 3 columns."""
+    forces = []
+    for table in re.split(re.escape(title) + r'\s*\(eV/Angst\)', text)[1:]:
+        lines = table.split('\n', total_atoms + 2)
+        try:
+            forces.append(np.array([line.split()[-3:] for line in lines[2:-1]], dtype=float).reshape(total_atoms, 3))
+        except ValueError:
+            continue
+    return forces
 
-    The question is repeated on invalid or empty input. Duplicates are removed.
+
+def find_max_forces(text, poscar, is_end, filepath):
+    """Return the largest force on one atom (eV/Å) for every ionic step.
+
+    VTST writes it. Without VTST it comes from a table: CHAIN + TOTAL is the NEB force of an
+    inner image, and TOTAL-FORCE is the DFT force, which is the right one for the end images.
+    As in VTST, frozen directions (flag F, along the lattice vectors) are set to 0 first.
     """
-    print(prompt or f"""
-Input element-symbol and/or atom-indexes to choose ({1:>3} to {total_atoms:>3})
-(Free-format input, e.g., 1 3 1-4 C H all)""")
-    while True:
-        selected_atoms, error = [], None
-        for select in input().split():
-            if 'all' in select:
-                selected_atoms.extend(range(total_atoms))
-                if not allow_all:
-                    error = "ERROR! Cannot use 'all' in this session. TRY AGAIN!"
-                break
-            if select.isnumeric() or '-' in select:
-                try:
-                    start, end = sorted(int(x) for x in (select.split('-') if '-' in select else [select] * 2))
-                    selected_atoms.extend(range(start - 1, end))
-                except ValueError:
-                    error = f"  ERROR! '{select}' is not a valid index or range. TRY AGAIN!"
-                    break
-            elif select in species:
-                selected_atoms.extend(i for i, symbol in enumerate(species) if symbol == select)
-            else:
-                error = f"  ERROR! '{select}' is not a species in this structure. TRY AGAIN!"
-                break
+    max_forces = re.findall(r'FORCES: max atom, RMS\s*(-?\d+\.\d+)', text)
+    if max_forces:
+        return [float(x) for x in max_forces]
 
-        selected_atoms = list(dict.fromkeys(selected_atoms))
-        if error is None and not selected_atoms:
-            error = "ERROR! No atoms selected! TRY AGAIN!"
-        elif error is None and not all(0 <= i < total_atoms for i in selected_atoms):
-            error = "ERROR! Wrong input atom-indexes! TRY AGAIN!"
-        if error is None:
-            return selected_atoms
-        print(error)
+    table = "TOTAL-FORCE" if is_end else "CHAIN + TOTAL"
+    forces = read_forces(text, table, poscar["total_atoms"])
+    if not forces and not is_end:
+        table = "TOTAL-FORCE"
+        forces = read_forces(text, table, poscar["total_atoms"])
+    if not forces:
+        print(f"WARNING! No forces in {filepath}. The maximum force is written as nan.")
+        return []
+    print(f"REMIND! No 'FORCES: max atom' line in {filepath} (VASP without VTST).\n"
+          f"        The maximum force is taken from the {table} table.")
+    if not is_end and table == "TOTAL-FORCE":
+        print("WARNING! This is the DFT force, not the NEB force: it also has the part along the path.")
+    if poscar["selective_dynamics"]:
+        free = [[not flag.strip('.').upper().startswith('F') for flag in flags] for flags in poscar["flags"]]
+        lattice_matrix = poscar["lattice_matrix"]
+        forces = [((force @ np.linalg.inv(lattice_matrix)) * free) @ lattice_matrix for force in forces]
+    return [np.linalg.norm(force, axis=1).max() for force in forces]
 
 
-def unwrap(positions_direct):
-    """Return the atoms in one piece, not cut by the cell boundary (fractional).
-
-    Along each axis the largest gap between atoms is taken as the empty space.
-    The first atom keeps its coordinates.
-    """
-    frac = positions_direct % 1.0
-    order = np.sort(frac, axis=0)
-    gaps = np.diff(order, axis=0, append=order[:1] + 1.0)
-    bottom = order[(np.argmax(gaps, axis=0) + 1) % len(order), range(3)]
-    unwrapped = (frac - bottom) % 1.0
-
-    return positions_direct[0] + (unwrapped - unwrapped[0])
-
-
-def read_OUTCAR(filepath, total_atoms):
+def read_OUTCAR(filepath, poscar, is_end):
     """Read what the tables need from an OUTCAR of VASP with the VTST code.
 
     Every value is the last one in the file, except the energies (sigma->0, eV) and the
@@ -241,18 +230,11 @@ def read_OUTCAR(filepath, total_atoms):
         print(f"ERROR! Could not parse energy from {filepath}")
         exit(1)
 
-    # Forces on the atoms: columns 4-6 of the last table
-    try:
-        rows = text.split('TOTAL-FORCE (eV/Angst)')[1:][-1].splitlines()[2:total_atoms + 2]
-        forces = np.array([row.split()[3:6] for row in rows], dtype=float).reshape(total_atoms, 3)
-    except (IndexError, ValueError):
-        forces = None
-
     is_ssneb = re.findall('LNEBCELL.*', text)[-1:]
     prefix = 'NEBCELL: ' if is_ssneb and is_ssneb[0].split()[-1].upper() == 'T' else 'NEB: '
     return {"energies":      [float(energy) for energy in energies],
-            "max_forces":    [float(x) for x in re.findall(r'FORCES: max atom, RMS\s*(-?\d+\.\d+)', text)],
-            "forces":        forces,
+            "max_forces":    find_max_forces(text, poscar, is_end, filepath),
+            "forces":        (read_forces(text, 'TOTAL-FORCE', poscar["total_atoms"]) or [None])[-1],
             "is_ssneb":      prefix == 'NEBCELL: ',
             "projection":    last(prefix + 'projections'),
             "distance_prev": last(prefix + 'distance', -3),
@@ -277,10 +259,11 @@ def read_images(directories):
         if images and poscar["species"] != images[0]["species"]:
             print(f"ERROR! The atoms in {directory} are not the same as in {directories[0]}.")
             exit(1)
-        images.append({**poscar, **read_OUTCAR(outcar, poscar["total_atoms"]), "directory": directory})
+        is_end = directory in (directories[0], directories[-1])
+        images.append({**poscar, **read_OUTCAR(outcar, poscar, is_end), "directory": directory})
         images[-1]["energy"] = images[-1]["energies"][-1]
         images[-1]["relative"] = images[-1]["energy"] - images[0]["energy"]
-        images[-1]["max_force"] = images[-1]["max_forces"][-1] if images[-1]["max_forces"] else 0.0
+        images[-1]["max_force"] = images[-1]["max_forces"][-1] if images[-1]["max_forces"] else np.nan
     return images
 
 

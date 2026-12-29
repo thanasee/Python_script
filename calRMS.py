@@ -18,7 +18,7 @@ the same supercell as the FORCE_CONSTANTS file.
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(0 if '-h' in argv or '--help' in argv else 1)
 
 
 _ELEMENT_SYMBOLS = [

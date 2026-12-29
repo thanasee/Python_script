@@ -9,7 +9,7 @@ import numpy as np
 def usage():
     """Print usage information and exit."""
     print("""
-Usage: vaspNEB.py <initial> <final> <images> [OPTIONS]
+Usage: vaspNEB.py <initial> <final> <images> [-linear]
 
 This script generates NEB image folders with POSCAR files by interpolating between two endpoint structures.
 The initial and final structures must be provided as POSCAR files, and the number of intermediate images (excluding endpoints) must be specified.
@@ -18,7 +18,7 @@ The -linear option can be used to switch to simple linear interpolation instead.
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(0 if '-h' in argv or '--help' in argv else 1)
 
 
 _ELEMENT_SYMBOLS = [
@@ -147,7 +147,7 @@ def write_POSCAR(filepath, poscar, direct=True):
             o.write("Selective dynamics\n")
         o.write("Direct\n" if direct else "Cartesian\n")
         for i, (position, label) in enumerate(zip(positions, labels)):
-            o.write("".join(f"{x:20.16f}" for x in position))
+            o.write("".join(f"{x:20.16f}" if -10 < x < 100 else f" {x:20.16f}" for x in position))
             if poscar["selective_dynamics"]:
                 o.write("".join(f"   {flag}" for flag in poscar["flags"][i]))
             o.write(f"   {label:>6s}\n")
@@ -238,7 +238,8 @@ def interpolate_idpp(initial, images, cutoff=8.0, max_step=0.2):
 
     free = np.ones((initial["total_atoms"], 3), dtype=bool)
     if initial["selective_dynamics"]:
-        free = np.char.upper(initial["flags"]) != 'F'
+        # VASP also accepts .FALSE.
+        free = ~np.char.startswith(np.char.lstrip(np.char.upper(initial["flags"]), '.'), 'F')
     if not free.all():
         print(f"REMIND! {np.count_nonzero(~free)} coordinate(s) flagged F in Selective dynamics "
               "are kept on the linear path during IDPP.")
@@ -284,6 +285,10 @@ def interpolate_idpp(initial, images, cutoff=8.0, max_step=0.2):
 def main():
     """Read the endpoints, interpolate, and write the image folders."""
     if '-h' in argv or '--help' in argv or len(argv) < 4:
+        usage()
+    unknown = [option for option in argv[4:] if option != '-linear']
+    if unknown:
+        print(f"ERROR! Unknown option: {' '.join(unknown)}")
         usage()
 
     try:

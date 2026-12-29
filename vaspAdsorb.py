@@ -20,7 +20,7 @@ This script support VASP5 position file format (i.e. POSCAR).
 This script was inspired by Aroon Ananchuensook
 and developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(0 if '-h' in argv or '--help' in argv else 1)
 
 
 _ELEMENT_SYMBOLS = [
@@ -48,16 +48,17 @@ VDW_RADIUS = {
     'Al': 2.25, 'Si': 2.19, 'P':  1.90, 'S':  1.89, 'Cl': 1.82, 'Ar': 1.83,
     'K':  2.73, 'Ca': 2.62, 'Sc': 2.58, 'Ti': 2.46, 'V':  2.42, 'Cr': 2.45,
     'Mn': 2.45, 'Fe': 2.44, 'Co': 2.40, 'Ni': 2.40, 'Cu': 2.38, 'Zn': 2.39,
-    'Ga': 2.32, 'Ge': 2.29, 'As': 1.88, 'Se': 1.82, 'Br': 1.86, 'Kr': 1.95,
+    'Ga': 2.32, 'Ge': 2.29, 'As': 1.88, 'Se': 1.82, 'Br': 1.86, 'Kr': 2.25,
     'Rb': 3.21, 'Sr': 2.84, 'Y':  2.75, 'Zr': 2.52, 'Nb': 2.56, 'Mo': 2.45,
     'Tc': 2.44, 'Ru': 2.46, 'Rh': 2.44, 'Pd': 2.15, 'Ag': 2.53, 'Cd': 2.49,
     'In': 2.43, 'Sn': 2.42, 'Sb': 2.47, 'Te': 1.99, 'I':  2.04, 'Xe': 2.06,
     'Cs': 3.48, 'Ba': 3.03, 'La': 2.98, 'Ce': 2.88, 'Pr': 2.92, 'Nd': 2.95,
-    'Pm': 2.90, 'Sm': 2.87, 'Eu': 2.83, 'Gd': 2.79, 'Tb': 2.87, 'Dy': 2.81,
-    'Ho': 2.76, 'Er': 2.75, 'Tm': 2.73, 'Yb': 2.76, 'Lu': 2.68, 'Hf': 2.63,
-    'Ta': 2.53, 'W':  2.57, 'Re': 2.49, 'Os': 2.48, 'Ir': 2.41, 'Pt': 2.29,
-    'Au': 2.32, 'Hg': 2.45, 'Tl': 2.47, 'Pb': 2.60, 'Bi': 2.54, 'Po': 2.80,
-    'At': 2.93, 'Rn': 2.02,
+    'Sm': 2.90, 'Eu': 2.87, 'Gd': 2.83, 'Tb': 2.79, 'Dy': 2.87, 'Ho': 2.81,
+    'Er': 2.83, 'Tm': 2.79, 'Yb': 2.80, 'Lu': 2.74, 'Hf': 2.63, 'Ta': 2.53,
+    'W':  2.57, 'Re': 2.49, 'Os': 2.48, 'Ir': 2.41, 'Pt': 2.29, 'Au': 2.32,
+    'Hg': 2.45, 'Tl': 2.47, 'Pb': 2.60, 'Bi': 2.54, 'Ac': 2.80, 'Th': 2.93,
+    'Pa': 2.88, 'U':  2.71, 'Np': 2.82, 'Pu': 2.81, 'Am': 2.83, 'Cm': 3.05,
+    'Cf': 3.05,
 }
 
 
@@ -199,7 +200,7 @@ def write_POSCAR(filepath, poscar, direct=True):
             o.write("Selective dynamics\n")
         o.write("Direct\n" if direct else "Cartesian\n")
         for i, (position, label) in enumerate(zip(positions, labels)):
-            o.write("".join(f"{x:20.16f}" for x in position))
+            o.write("".join(f"{x:20.16f}" if -10 < x < 100 else f" {x:20.16f}" for x in position))
             if poscar["selective_dynamics"]:
                 o.write("".join(f"   {flag}" for flag in poscar["flags"][i]))
             o.write(f"   {label:>6s}\n")
@@ -291,6 +292,8 @@ def ask_distance(prompt):
 
 def vdw_radii(species):
     """Return the Alvarez vdW radius of each atom in Å (2.00 with a REMIND if not tabulated)."""
+    # The fractional H of VASP (H.25 to H1.75) has the radius of H
+    species = [element.rstrip('.0123456789') for element in species]
     for element in dict.fromkeys(species):
         if element not in VDW_RADIUS:
             print(f"REMIND! No Alvarez vdW radius for {element}. Using 2.00 Angstrom.")

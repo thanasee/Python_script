@@ -58,7 +58,7 @@ Compares DFT and MLFF force constants from Phono3py HDF5 files (2nd or 3rd order
 Usage: compareIFCs.py <DFT input> <MLFF input>
 ```
 
-**Output:** `2ndIFCs.dat` or `3rdIFCs.dat` — DFT value, MLFF − DFT
+**Output:** `2ndIFCs.dat` or `3rdIFCs.dat` — DFT value, MLFF − DFT, count. Symmetry gives many equal values, so every pair is written once (sorted by the DFT value) with the number of times it occurs; use the count as weight in statistics.
 
 #### `reorderPhonopy.py`
 **Inspired by:** [raymond-yiqunwang/phonon_bandplot](https://github.com/raymond-yiqunwang/phonon_bandplot)
@@ -87,7 +87,8 @@ Usage: getQPATH.py <input band.dat>
 Usage: convergePhono3py.py
 ```
 
-**Output** (Q<sub>x</sub> Q<sub>y</sub> Q<sub>z</sub> xx yy zz yz xz xy): `KappaVsMesh.dat` plus one `*VsMesh.dat` per extra dataset present (`Kappa_RTA`, `Kappa_intra*`, `Kappa_inter`). `--tt` datasets are written as stored (with --lbte --tt, `kappa` and `kappa_RTA` hold only the intra-band terms).
+**Output** (Q<sub>x</sub> Q<sub>y</sub> Q<sub>z</sub> xx yy zz yz xz xy): `KappaVsMesh.dat` plus one `*VsMesh.dat` per extra dataset present (`Kappa_RTA`, `Kappa_intra*`, `Kappa_inter`). If a file name has sigma (`--sigma`, `--sigma-cutoff`), `Sigma(THz)` and `Cutoff` are added as the last columns, with one block of rows per sigma (0 = tetrahedron method). `--tt` datasets are written as stored (with --lbte --tt, `kappa` and `kappa_RTA` hold only the intra-band terms).
+
 
 #### `analyzePhono3py.py`
 
@@ -97,14 +98,21 @@ Mode-resolved thermal transport from one Phono3py 4.x `kappa-mXXX.hdf5` file (`-
 Usage: analyzePhono3py.py <kappa HDF5 file> <gruneisen HDF5 file (optional)>
 ```
 
-Without a Grüneisen file on the same mesh, the script offers to run `phono3py --mesh <mesh> --gruneisen`. The optional 2D renormalization is recorded in `Renorm2D_info-mXXX.dat`. κ<sub>L</sub> is in W/(m·K), Voigt order (xx yy zz yz xz xy).
+Two parts are calculated with the Python API of Phono3py, after all other files are written. They read `phono3py.yaml` or `phono3py_disp.yaml` in the current directory; if something is missing, the part is skipped with a warning.
+- **Grüneisen parameters**, if no file on the same mesh is given: need `fc2.hdf5` and `fc3.hdf5` (from the same supercell), and `BORN` if it was used for κ<sub>L</sub>. They are saved in `gruneisen-mXXX.hdf5`.
+- **Three-phonon phase space:** needs Phono3py 4.15 or newer, but no force constants.
+
+The optional 2D renormalization is recorded in `Renorm2D_info-mXXX.dat`. κ<sub>L</sub> is in W/(m·K), Voigt order (xx yy zz yz xz xy).
 
 **Output** (`<tag>-mXXX.dat`):
 - **vs. temperature:** total, per-band and % κ<sub>L</sub>, C<sub>v</sub>, average lifetimes (`KappaVsT`, `Kappa_bandVsT`, `ContributeKappaVsT`, …)
 - **vs. frequency:** group velocity, Grüneisen, isotope scattering, P<sub>qj</sub> (`GvVsFrequency`, `GruneisenVsFrequency`, …)
 - **per temperature** (`T<value>K/`): Γ, τ, and mode, cumulative and derivative κ<sub>L</sub> vs. frequency and mean free path
+- **phase space** (convention of ShengBTE): `P3_Absorption`, `P3_Emission` and `P3` `VsFrequency` (ps), and per temperature the same for `WP3` (ps<sup>4</sup>); `Qpoints` has the q-point and weight of each row in all files vs. frequency
 
-**Notes:** the mean free path includes isotope and boundary scattering if κ<sub>L</sub> does (Γ and τ do not); a file without `kappa` (or without `group_velocity`, except `--reducible-colmat` files) stops the script; `--tt` datasets are written as stored, with no derived total; `--lbte --reducible-colmat` writes only κ<sub>L</sub> vs. temperature; `ContributeKappaVsT` and `Tau_CRTAVsT` use the sum of `mode_kappa` if it differs from `kappa`; outputs needing a missing dataset (`mode_kappa`, `mode_kappa_RTA`, `gv_by_gv`) are skipped with a warning.
+**Phase space:** every mode is taken at its own frequency, with the tetrahedron method or the sigma of the kappa file. Acoustic modes at Γ and imaginary modes are written as 0. In 2D materials, WP3 does not converge with the mesh, because soft ZA phonons near Γ dominate it: always give the mesh, and compare materials only with a similar q-point spacing.
+
+**Notes:** the mean free path includes isotope and boundary scattering if κ<sub>L</sub> does (Γ and τ do not); a file without `kappa` (or without `group_velocity`, except `--reducible-colmat` files) stops the script; `--tt` datasets are written as stored, with no derived total; `--lbte --reducible-colmat` files give only κ<sub>L</sub> vs. temperature (run Phono3py without this option for all files); `ContributeKappaVsT` and `Tau_CRTAVsT` use the sum of `mode_kappa` if it differs from `kappa`; outputs needing a missing dataset (`mode_kappa`, `mode_kappa_RTA`, `gv_by_gv`) are skipped with a warning.
 
 #### `poscar2control.py`
 
@@ -114,7 +122,9 @@ Converts a POSCAR into `CONTROL.initial` for [ShengBTE](https://www.shengbte.org
 Usage: poscar2control.py <POSCAR>
 ```
 
-Asks for 2D and the vacuum direction (vacuum shrunk to the automatic or a manual thickness, see Design Conventions), q-point spacing (→ `ngrid`), supercell (→ `scell`, must match the force constants) and 3- or 4-phonon settings (CPU or GPU). Other tags are hard-coded (e.g. `T=300.`, `isotopes=.true.`, `nonanalytic=.false.`).
+Asks for 2D and the vacuum direction (vacuum shrunk to the automatic or a manual thickness, see Design Conventions), q-point spacing (→ `ngrid`), supercell (→ `scell`, must match the force constants), LO-TO splitting (→ `nonanalytic`, `epsilon`, `born`) and 3- or 4-phonon settings (CPU or GPU). Other tags are hard-coded (e.g. `T=300.`, `isotopes=.true.`). A 3-phonon file has `nthreads`, so it is for ShengBTE only, not for FourPhonon.
+
+For the LO-TO splitting, ε and Z\* come from the first usable source in the current directory: `BORN`, `OUTCAR` (`LEPSILON = .TRUE.`), or typed values. They must belong to the cell of the POSCAR; in 2D, ε is multiplied by old / new cell height.
 
 #### `analyzeShengBTE.py`
 
@@ -329,6 +339,8 @@ Builds a supercell from a 3- or 9-value integer matrix, read from `TRANSMAT.in` 
 Usage: vaspSupercell.py <POSCAR> <output POSCAR>
 ```
 
+If the first vector of the supercell is not along x (or the second not in the xy plane), the script asks whether to rotate the lattice. It is a pure rotation: only the lattice lines change. Without an answer (e.g. in a job script), the lattice is not rotated. Supercells for force constants must come from Phonopy/Phono3py.
+
 #### `vaspUnitcell.py`
 **Inspired by:** [VASPKIT](https://vaspkit.com/)
 
@@ -396,7 +408,7 @@ Usage: vaspMove.py <input POSCAR> <output POSCAR>
 
 #### `mlError.py`
 
-Bayesian error estimates (`BEEF`) and training RMSE (`ERR`) from the `ML_LOGFILE` of a training run (`ML_MODE = train`).
+Bayesian error estimates (`BEEF`) and training RMSE (`ERR`) from the `ML_LOGFILE` of a training or refit run (`ML_MODE = train` or `refit`).
 
 ```
 Usage: mlError.py <ML_LOGFILE>
@@ -407,6 +419,8 @@ Usage: mlError.py <ML_LOGFILE>
 #### `mlRegression.py`
 
 RMSE, MAE and R<sup>2</sup> of MLFF against DFT for energies (meV/atom), forces (eV/Å) and stresses (kbar) from `ML_REG`, which VASP writes for `ML_MODE = train` or `select`. Add the `ML_ABN` of the same run if the structures have different numbers of atoms; without it, energies per atom can be wrong with no warning.
+
+With `ML_ABN`, its energies, forces and stresses are also compared with the DFT values in `ML_REG`. A warning is printed if they do not match: files from different runs, another order of the structures, or another stress order. VASP writes the stress in `ML_REG` in the order XX XY ZX YY YZ ZZ; the blocks of `Stress.dat` are in the order XX YY ZZ XY YZ ZX. In `Stress.dat` files made before 2026-12-29, four block names are wrong: "YY" is XY, "ZZ" is ZX, "XY" is YY and "ZX" is ZZ (RMSE, MAE and R<sup>2</sup> are right).
 
 ```
 Usage: mlRegression.py <ML_REG> [ML_ABN]
@@ -422,6 +436,8 @@ Converts `ML_AB` to extended XYZ for MACE, NequIP, GPUMD and similar codes, with
 ```
 Usage: mlab2extxyz.py <ML_AB input> <output.extxyz>
 ```
+
+MACE looks for `REF_energy`, `REF_forces` and `REF_stress` by default, so run it with `--energy_key energy --forces_key forces --stress_key stress`.
 
 #### `xml2mlab.py`
 
@@ -464,6 +480,8 @@ Usage: vaspNEB.py <initial POSCAR> <final POSCAR> <N_images> [-linear]
 
 Analyzes a finished NEB run in the current directory (every image folder needs an `OUTCAR`; tangent forces need VASP with VTST); SSNEB is detected automatically. `nj` is the number of spline points per interval (default 20).
 
+Without the VTST line `FORCES: max atom`, the maximum force comes from the force tables in `OUTCAR`, with a `REMIND!`: `TOTAL-FORCE` for the end images and `CHAIN + TOTAL` for the inner ones. Frozen directions do not count.
+
 ```
 Usage: analyzeNEB.py [nj]
 ```
@@ -477,10 +495,10 @@ Usage: analyzeNEB.py [nj]
 #### `vaspCharge.py`
 **Inspired by:** [VASPKIT](https://vaspkit.com/)
 
-One of ten tasks on a CHGCAR, CHG or PARCHG (non-collinear files are not supported).
+One of ten tasks on a CHGCAR, CHG or PARCHG, or one of six on a LOCPOT (non-collinear files are not supported).
 
 ```
-Usage: vaspCharge.py <CHGCAR>
+Usage: vaspCharge.py <CHGCAR or LOCPOT>
 ```
 
 1. Slice → `SLICE_X.grd`, `SLICE_Y.grd`, `CHGSLICE.grd`
@@ -496,6 +514,12 @@ Usage: vaspCharge.py <CHGCAR>
 
 `.vasp` files keep VASP's ρ·V<sub>cell</sub> without augmentation (for visualization only). Densities in `.grd` and `.dat` files are in e/Å<sup>3</sup>; the `*_X.grd`/`*_Y.grd` coordinate grids, positions and `STM_TOPOGRAPHY.grd` heights are in Å.
 
+**LOCPOT:** a file with `LOCPOT` in its name is read as a potential in eV. Tasks 1, 5, 6, 7 and 8 write `POTSLICE.grd`, `POTLAVG.grd`, `POT_PLANAR_AVERAGE.dat`, `POT_MACROSCOPIC_AVERAGE.dat` and `POT_LINE.dat`. If the two spins differ (`ISPIN = 2` with `LVTOT`), each has three files: `_UP`, `_DW` and `_AVG`.
+
+11. Work function of a slab → `WORK_FUNCTION.dat`, with one value, or one for each side (Janus layers, `LDIPOL = .TRUE.`)
+
+The Fermi energy comes from the `OUTCAR` beside the LOCPOT, or is typed; for a semiconductor, type the VBM energy to get the ionization energy. Use `LVHAR = .TRUE.`: a warning is printed for `LVTOT`, and if the potential is not flat in the vacuum.
+
 #### `vaspChargeDiff.py`
 **Inspired by:** [VASPKIT](https://vaspkit.com/)
 
@@ -509,13 +533,21 @@ Usage: vaspChargeDiff.py <CHGCAR_AB> <CHGCAR_A> <CHGCAR_B>
 
 #### `plotGrid.py`
 
-Filled-contour plot of a VASPKIT-style 2D grid (`X.grd`, `Y.grd` and a value grid), with prompted axis labels.
+Filled-contour plot of a VASPKIT-style 2D grid (`X.grd`, `Y.grd` and a value grid), with prompted data type and axis labels.
 
 ```
 Usage: plotGrid.py <X.grd> <Y.grd> <CHGLAVG.grd> [output prefix]
 ```
 
-**Output:** `<prefix>.png` (300 dpi) and `<prefix>.dat` (X Y value, e.g. for Origin); edit `CHGLAVG_LABEL` for another colorbar label (`STM_TOPOGRAPHY.grd` gets a height label by itself).
+1. **Charge density** ρ
+2. **Charge density difference** Δρ — red = more charge, white = zero, blue = less
+3. **Spin density** ρ<sub>↑</sub> − ρ<sub>↓</sub> — red = spin up, white = zero, blue = spin down
+
+For 2 and 3, the limit of the color bar is asked for; Enter takes the value that 99.5% of the points are below, so a sharp peak near a nucleus does not hide the rest. Use the same limit for maps that are compared. `STM_TOPOGRAPHY.grd` (height) and `POT*.grd` (potential in eV) are recognized by their names, without this question.
+
+A Δρ map is made with `vaspChargeDiff.py` → `CHGDIFF.vasp` → `vaspCharge.py` (task 1 or 5) → `plotGrid.py`; for the spin density, start with task 3 of `vaspCharge.py`.
+
+**Output:** `<prefix>.png` (300 dpi) and `<prefix>.dat` (X Y value, e.g. for Origin)
 
 ---
 
@@ -549,8 +581,9 @@ Sc–Cu, Y–Ag, Hf–Au, Ce–Yb and U get magnetic defaults and other elements
 - Interactive prompts ask again on invalid input, with `readline` line editing
 - POSCAR input: VASP4/5/6, any scaling factor, Selective Dynamics, non-orthogonal cells; VASP4 element names come from `POTCAR`, or are asked for if it is missing
 - Output POSCARs carry atom labels, one digit wider than the largest element count (e.g. `Mo01`, `S02`); `.dat` files have column headers for xmgrace
+- Exit code: 0 after a normal run or `-h`, 1 after an error, wrong arguments or if nothing was found, so `script.py ... && sbatch job.sh` does not continue after a problem
 - Messages: `ERROR!` stops the script (or asks again at a prompt); `WARNING!` reports a problem and continues; `REMIND!` notes a default or assumption
-- vdW radii: S. Alvarez, *Dalton Trans.* **42**, 8617 (2013); 2.00 Å beyond Rn
+- vdW radii: S. Alvarez, *Dalton Trans.* **42**, 8617 (2013), for all elements with a POTCAR (fractional H, `H.25` to `H1.75`, as H); 2.00 Å (with a `REMIND!`) for Pm, Po, At, Rn, Fr and Ra, which have no Alvarez value
 - Automatic gaps (`vaspStack.py`, `vaspTwist.py`, `vaspAdsorb.py` mode 1): the outermost vdW spheres of the two parts just touch
 - 2D thickness t (`analyzePhono3py.py`, `convergePhono3py.py`, `poscar2control.py`): automatic (between the outermost vdW sphere surfaces) or manual; a warning is printed if the chosen vacuum direction does not have the largest empty gap
 - 2D renormalization (`convergePhono3py.py`, `analyzePhono3py.py`): κ<sub>L</sub> is multiplied by L<sub>proj</sub>/t (cell height / 2D thickness); units stay W/(m·K)

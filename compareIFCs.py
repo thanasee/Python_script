@@ -13,10 +13,11 @@ Usage: compareIFCs.py <DFT input> <MLFF input>
 
 This script extract interatomic force constant from HDF5 files, which calculated from Phono3py package.
 Autodetect the order of IFCs (2nd or 3rd).
+Symmetry gives many equal values, so every pair of values is written once, with the number of times it occurs.
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(0 if '-h' in argv or '--help' in argv else 1)
 
 
 # Dataset in the HDF5 file: short name, label, unit and output file
@@ -36,6 +37,30 @@ def find_orders(filepath):
         return [key for key in ORDERS if key in f]
 
 
+def read_parts(dft, mlff):
+    """Yield the DFT values and MLFF - DFT atom by atom (first index), so that a full fc3 does not fill the memory."""
+    step = dft.chunks[0] if dft.chunks else 1
+    for start in range(0, len(dft), step):
+        part = dft[start:start + step]
+        yield from zip(part, mlff[start:start + step] - part)
+
+
+def compare(dft, mlff):
+    """Return the different pairs of values and their counts, the RMSE and the largest |residual|.
+
+    A pair is DFT + 1j * residual, rounded to the 8 decimals of the output file.
+    """
+    pairs, counts, square, largest = np.empty(0, dtype=complex), np.empty(0), 0.0, []
+    for x, residual in read_parts(dft, mlff):
+        square += np.sum(residual ** 2)
+        largest.append(np.abs(residual).max())
+        # + 0.0 turns -0.0 into 0.0
+        new, n_new = np.unique(np.round(x.ravel(), 8) + 0.0 + 1j * (np.round(residual.ravel(), 8) + 0.0), return_counts=True)
+        pairs, index = np.unique(np.concatenate([pairs, new]), return_inverse=True)
+        counts = np.bincount(index, weights=np.concatenate([counts, n_new]))
+    return pairs, counts, np.sqrt(square / dft.size), np.max(largest)
+
+
 def main():
     """Compare the IFCs of DFT and MLFF; the 2nd order is used if both files have it."""
     if '-h' in argv or '--help' in argv or len(argv) != 3:
@@ -52,18 +77,19 @@ def main():
 
     name, label, unit, output_file = ORDERS[common[0]]
     with h5.File(argv[1], 'r') as dft_file, h5.File(argv[2], 'r') as mlff_file:
-        dft, mlff = dft_file[common[0]][()], mlff_file[common[0]][()]
-    if dft.shape != mlff.shape:
-        print(f"ERROR! Shape mismatch for {name}: DFT {dft.shape} vs MLFF {mlff.shape}.")
-        exit(1)
+        dft, mlff = dft_file[common[0]], mlff_file[common[0]]
+        if dft.shape != mlff.shape:
+            print(f"ERROR! Shape mismatch for {name}: DFT {dft.shape} vs MLFF {mlff.shape}.")
+            exit(1)
 
-    residual = mlff - dft
-    print(f"[{label}] RMSE: {np.sqrt(np.mean(residual ** 2)):.6f} {unit} | "
-          f"Max |residual|: {np.max(np.abs(residual)):.6f} {unit}")
+        pairs, counts, rmse, largest = compare(dft, mlff)
+        n_values = dft.size
+
+    print(f"[{label}] RMSE: {rmse:.6f} {unit} | Max |residual|: {largest:.6f} {unit}")
     with open(output_file, 'w') as o:
-        o.write(f"# {label} comparison ({unit})\n")
-        o.write(f"#{'DFT':>18}{'MLFF - DFT':>18}\n")
-        o.writelines(f"{x:>18.8f}{y:>18.8f}\n" for x, y in zip(dft.ravel().tolist(), residual.ravel().tolist()))
+        o.write(f"# {label} comparison ({unit}): {len(pairs)} different pairs of {n_values} values\n")
+        o.write(f"#{'DFT':>18}{'MLFF - DFT':>18}{'Count':>12}\n")
+        np.savetxt(o, np.column_stack([pairs.real, pairs.imag, counts]), fmt="%18.8f%18.8f%12d")
 
 
 if __name__ == '__main__':

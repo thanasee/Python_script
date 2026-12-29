@@ -39,7 +39,7 @@ Title can choose by:
 This script was inspired by Klichchupong Dabsamut
 and developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(0 if '-h' in argv or '--help' in argv else 1)
 
 
 def read_data(filepath):

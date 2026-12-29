@@ -26,7 +26,7 @@ Output files:
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(0 if '-h' in argv or '--help' in argv else 1)
 
 
 def stop_missing(name, source):
@@ -125,9 +125,9 @@ def repeat_elements(elements, counts):
 
 
 def write_INCAR_LR(epsilon, borns):
-    """Write the VASP tags; every line has one column of a tensor (xx yx zx, then xy yy zy, then xz yz zz)."""
-    epsilon_text, borns_text = ('\\\n'.join('  '.join(f'{x:>12.8f}' for x in column) for tensor in tensors
-                                            for column in tensor.T) for tensors in ([epsilon], borns))
+    """Write the VASP tags; every line has one row of a tensor, as in OUTCAR (row = field direction)."""
+    epsilon_text, borns_text = ('\\\n'.join('  '.join(f'{x:>12.8f}' for x in row) for tensor in tensors for row in tensor)
+                                for tensors in ([epsilon], borns))
     with open('INCAR.LR', 'w') as o:
         o.write(f"PHON_DIELECTRIC = \\\n{epsilon_text}\n\nPHON_BORN_CHARGES = \\\n{borns_text}\n")
 

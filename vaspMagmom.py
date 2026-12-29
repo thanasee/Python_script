@@ -19,7 +19,7 @@ read from a POSCAR/CONTCAR file, using standard per-element default moments.
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(0 if '-h' in argv or '--help' in argv else 1)
 
 
 _ELEMENT_SYMBOLS = [

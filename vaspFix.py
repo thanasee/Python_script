@@ -16,7 +16,7 @@ for fix atom in Structure file.
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(0 if '-h' in argv or '--help' in argv else 1)
 
 
 _ELEMENT_SYMBOLS = [
@@ -176,7 +176,7 @@ def write_POSCAR(filepath, poscar, direct=True):
             o.write("Selective dynamics\n")
         o.write("Direct\n" if direct else "Cartesian\n")
         for i, (position, label) in enumerate(zip(positions, labels)):
-            o.write("".join(f"{x:20.16f}" for x in position))
+            o.write("".join(f"{x:20.16f}" if -10 < x < 100 else f" {x:20.16f}" for x in position))
             if poscar["selective_dynamics"]:
                 o.write("".join(f"   {flag}" for flag in poscar["flags"][i]))
             o.write(f"   {label:>6s}\n")
@@ -361,9 +361,9 @@ Choices of fixing atoms method
         print("ERROR! Must choose fixing atoms method")
 
     if mode == '3':
-        # 'T' in the file keeps the existing flag, so choice A only adds fixes
+        # Only fixed directions (F or .FALSE.) are taken from the file, so choice A only adds fixes
         file_flags = select_file(poscar["total_atoms"], labels)
-        return np.where(file_flags == 'T', flags, file_flags)
+        return np.where(np.char.startswith(np.char.lstrip(np.char.upper(file_flags), '.'), 'F'), 'F', flags)
     selected_atoms = select_index(poscar["total_atoms"], poscar["species"]) if mode == '1' else select_radius(poscar)
     flags[np.ix_(selected_atoms, select_direction(poscar["is_direct"]))] = 'F'
     return flags

@@ -2,10 +2,22 @@
 
 from sys import argv, exit
 import os
-import subprocess
+from types import SimpleNamespace
 import readline
 import numpy as np
 import h5py as h5
+try:
+    import phono3py
+    from phono3py.phonon3.gruneisen import Gruneisen
+except ImportError:
+    phono3py = None   # only needed for the Gruneisen parameters, P3 and WP3
+try:
+    from phono3py.interface.phono3py_yaml import Phono3pyYaml
+    from phono3py.phonon3.triplets import TripletsAtQ, compute_integration_weights, get_triplets_at_q
+    from phonopy.phonon.grid import BZGrid, get_ir_grid_points
+    from phonopy.structure.symmetry import Symmetry
+except ImportError:
+    TripletsAtQ = None   # P3 and WP3 need phono3py 4.15 or newer
 
 
 def usage():
@@ -16,12 +28,16 @@ Usage: analyzePhono3py.py <kappa input> <gruneisen input (optional)>
 This script extracts thermal transport properties from a Phono3py kappa HDF5 file.
 Frequency-resolved properties are written for each temperature in T<temperature>K folders.
 
-When no Gruneisen file is given, or it does not exist or is on another mesh,
-the script asks whether to run 'phono3py --mesh <mesh> --gruneisen' in the current directory.
+When no Gruneisen file is given, or it does not exist or is on another mesh, the Gruneisen parameters are
+calculated with phono3py. This needs fc2.hdf5, fc3.hdf5 and phono3py.yaml or phono3py_disp.yaml in the
+current directory (and BORN, if it was used for kappa); otherwise they are skipped.
+
+The three-phonon phase space (P3 and WP3, convention of ShengBTE) is also calculated. It needs phono3py 4.15
+or newer and phono3py.yaml or phono3py_disp.yaml in the current directory; otherwise it is skipped.
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(0 if '-h' in argv or '--help' in argv else 1)
 
 
 _ELEMENT_SYMBOLS = [
@@ -49,16 +65,17 @@ VDW_RADIUS = {
     'Al': 2.25, 'Si': 2.19, 'P':  1.90, 'S':  1.89, 'Cl': 1.82, 'Ar': 1.83,
     'K':  2.73, 'Ca': 2.62, 'Sc': 2.58, 'Ti': 2.46, 'V':  2.42, 'Cr': 2.45,
     'Mn': 2.45, 'Fe': 2.44, 'Co': 2.40, 'Ni': 2.40, 'Cu': 2.38, 'Zn': 2.39,
-    'Ga': 2.32, 'Ge': 2.29, 'As': 1.88, 'Se': 1.82, 'Br': 1.86, 'Kr': 1.95,
+    'Ga': 2.32, 'Ge': 2.29, 'As': 1.88, 'Se': 1.82, 'Br': 1.86, 'Kr': 2.25,
     'Rb': 3.21, 'Sr': 2.84, 'Y':  2.75, 'Zr': 2.52, 'Nb': 2.56, 'Mo': 2.45,
     'Tc': 2.44, 'Ru': 2.46, 'Rh': 2.44, 'Pd': 2.15, 'Ag': 2.53, 'Cd': 2.49,
     'In': 2.43, 'Sn': 2.42, 'Sb': 2.47, 'Te': 1.99, 'I':  2.04, 'Xe': 2.06,
     'Cs': 3.48, 'Ba': 3.03, 'La': 2.98, 'Ce': 2.88, 'Pr': 2.92, 'Nd': 2.95,
-    'Pm': 2.90, 'Sm': 2.87, 'Eu': 2.83, 'Gd': 2.79, 'Tb': 2.87, 'Dy': 2.81,
-    'Ho': 2.76, 'Er': 2.75, 'Tm': 2.73, 'Yb': 2.76, 'Lu': 2.68, 'Hf': 2.63,
-    'Ta': 2.53, 'W':  2.57, 'Re': 2.49, 'Os': 2.48, 'Ir': 2.41, 'Pt': 2.29,
-    'Au': 2.32, 'Hg': 2.45, 'Tl': 2.47, 'Pb': 2.60, 'Bi': 2.54, 'Po': 2.80,
-    'At': 2.93, 'Rn': 2.02,
+    'Sm': 2.90, 'Eu': 2.87, 'Gd': 2.83, 'Tb': 2.79, 'Dy': 2.87, 'Ho': 2.81,
+    'Er': 2.83, 'Tm': 2.79, 'Yb': 2.80, 'Lu': 2.74, 'Hf': 2.63, 'Ta': 2.53,
+    'W':  2.57, 'Re': 2.49, 'Os': 2.48, 'Ir': 2.41, 'Pt': 2.29, 'Au': 2.32,
+    'Hg': 2.45, 'Tl': 2.47, 'Pb': 2.60, 'Bi': 2.54, 'Ac': 2.80, 'Th': 2.93,
+    'Pa': 2.88, 'U':  2.71, 'Np': 2.82, 'Pu': 2.81, 'Am': 2.83, 'Cm': 3.05,
+    'Cf': 3.05,
 }
 
 
@@ -70,6 +87,7 @@ TENSOR = "  %10.3f" * 6
 KAPPA_KEYS = ("kappa", "mode_kappa", "kappa_RTA", "mode_kappa_RTA",                  # --br and --lbte
               "kappa_intra", "kappa_inter", "kappa_intra_RTA", "kappa_intra_exact")   # --tt njc23/ibdb19
 SPECTRAL_BINS = 200  # bins of the derivative_* files (uniform in frequency, log-spaced in MFP)
+PHASE_SPACE_CUTOFF = 0.0   # THz; modes up to this frequency are left out of P3 and WP3
 
 
 def read_POSCAR(filepath):
@@ -178,6 +196,8 @@ def unwrap(positions_direct):
 
 def vdw_radii(species):
     """Return the Alvarez vdW radius of each atom in Å (2.00 with a REMIND if not tabulated)."""
+    # The fractional H of VASP (H.25 to H1.75) has the radius of H
+    species = [element.rstrip('.0123456789') for element in species]
     for element in dict.fromkeys(species):
         if element not in VDW_RADIUS:
             print(f"REMIND! No Alvarez vdW radius for {element}. Using 2.00 Angstrom.")
@@ -323,7 +343,8 @@ def read_kappa(filepath):
     with h5.File(filepath, 'r') as f:
         data = {key: f[key][()] if key in f else None for key in (
             "frequency", "gamma", "group_velocity", "gv_by_gv", "heat_capacity", "mesh", "temperature", "weight",
-            "kappa_unit_conversion", "gamma_isotope", "boundary_mfp", "gamma_N", "gamma_U", "ave_pp", *KAPPA_KEYS)}
+            "kappa_unit_conversion", "gamma_isotope", "boundary_mfp", "gamma_N", "gamma_U", "ave_pp",
+            "grid_matrix", "grid_point", "qpoint", "sigma", "sigma_cutoff_width", *KAPPA_KEYS)}
     for key in KAPPA_KEYS:
         if data[key] is not None:
             data[key][np.abs(data[key]) < 1e-12] = 0.0
@@ -350,29 +371,157 @@ def read_gruneisen(filepath, shape):
     return gruneisen
 
 
-def run_gruneisen(mesh, shape):
-    """Ask to calculate the Gruneisen parameters with phono3py; return them, or None."""
-    mesh = [str(x) for x in mesh]
-    command = f"phono3py --mesh {' '.join(mesh)} --gruneisen"
+def find_yaml():
+    """Return the name of the phono3py structure file in the current directory, or None."""
+    for name in ("phono3py.yaml", "phono3py_disp.yaml"):
+        if os.path.exists(name):
+            return name
+    print("WARNING! phono3py.yaml or phono3py_disp.yaml does not exist in the current directory.")
+    return None
+
+
+def calculate_gruneisen(data):
+    """Calculate the mode Gruneisen parameters with phono3py and save them in gruneisen-m*.hdf5; None if it fails."""
     print("\nGruneisen parameter:")
-    print(f"  [y] Calculate with '{command}'")
-    print("  [n] Skip (no GruneisenVsFrequency output)")
-    while (choice := input("Select (y or n): ").strip().lower()) not in ('y', 'yes', 'n', 'no'):
-        print("  ERROR! Please enter y or n.")
-    if choice.startswith('n'):
-        print("Gruneisen calculation is skipped. GruneisenVsFrequency output is skipped.")
+    if phono3py is None:
+        print("WARNING! phono3py is not installed.")
+        return None
+    if (structure_file := find_yaml()) is None:
+        return None
+    try:
+        ph3 = phono3py.load(structure_file, produce_fc=False)
+        if ph3.fc2 is None or ph3.fc3 is None:
+            print("WARNING! fc2.hdf5 or fc3.hdf5 does not exist in the current directory.")
+            return None
+        if ph3.fc2.shape[1] != ph3.fc3.shape[1]:
+            print("WARNING! The Gruneisen calculation needs the same supercell for fc2 and fc3.")
+            return None
+        print(f"Calculating Gruneisen parameters of {len(data['weight'])} q-points ...", flush=True)
+        is_grg = data["grid_matrix"] is not None   # --grg
+        result = Gruneisen(ph3.fc2, ph3.fc3, ph3.supercell, ph3.primitive, nac_params=ph3.nac_params)
+        result.set_sampling_mesh(data["grid_matrix" if is_grg else "mesh"], ph3.primitive_symmetry, use_grg=is_grg)
+        result.run()
+    except Exception as error:   # wrong files: the other outputs do not need this part
+        print(f"WARNING! Gruneisen calculation by phono3py failed: {error}")
         return None
 
-    gruneisen = None
-    if subprocess.run(command, shell=True).returncode == 0 and os.path.exists("gruneisen.hdf5"):
-        filepath = f"gruneisen-m{''.join(mesh)}.hdf5"
-        os.rename("gruneisen.hdf5", filepath)
-        gruneisen = read_gruneisen(filepath, shape)
-    else:
-        print("WARNING! Gruneisen calculation by phono3py failed.")
-    if gruneisen is None:
-        print("         GruneisenVsFrequency output is skipped.")
-    return gruneisen
+    if result.frequencies.shape != data["frequency"].shape:
+        print("WARNING! The q-points or bands of the Gruneisen calculation are not those of the kappa file.")
+        return None
+    difference = np.abs(result.frequencies - data["frequency"]).max()
+    if difference > 0.01:
+        print(f"WARNING! The frequencies from fc2.hdf5 differ from the kappa file by up to {difference:.2f} THz. "
+              "Check fc2.hdf5 and BORN.")
+    result.write(f"gruneisen-m{''.join(map(str, data['mesh']))}")
+    return np.trace(result.gruneisen_parameters, axis1=2, axis2=3) / 3
+
+
+def read_grid(data):
+    """Return the grid of the Brillouin zone and the frequencies (THz) of all its points, or None.
+
+    The kappa file has the irreducible q-points; the others have the same frequencies by symmetry.
+    The lattice and the symmetry come from phono3py.yaml or phono3py_disp.yaml.
+    """
+    if (structure_file := find_yaml()) is None:
+        return None
+    structure = Phono3pyYaml()
+    structure.read(structure_file)
+    primitive, frequency, grid_point = structure.primitive, data["frequency"], data["grid_point"]
+    is_grg = data["grid_matrix"] is not None   # --grg
+    try:
+        grid = BZGrid(data["grid_matrix" if is_grg else "mesh"], lattice=primitive.cell,
+                      symmetry_dataset=Symmetry(primitive).dataset, use_grg=is_grg)
+    except RuntimeError:   # the mesh does not have the symmetry of this structure
+        grid = None
+    if grid is not None and grid_point is not None and 3 * len(primitive) == frequency.shape[1]:
+        # Row in the kappa file of every grid point
+        row = np.full(np.prod(data["mesh"]), -1)
+        row[grid.bzg2grg[grid_point]] = np.arange(len(frequency))
+        row = row[get_ir_grid_points(grid)[2]]
+        if (row.min() >= 0 and np.array_equal(np.bincount(row), data["weight"])
+                and np.allclose(grid.addresses[grid_point] @ grid.QDinv.T, data["qpoint"], atol=1e-6)):
+            return grid, frequency[row[grid.bzg2grg]]
+    print(f"WARNING! The structure in {structure_file} does not fit the q-points of the kappa file.")
+    return None
+
+
+def sum_triplets(g, weight, used, inverse, occupation):
+    """Sum the integration weights of one q-point over all pairs of partner modes.
+
+    used (0 or 1) and inverse (1 / frequency) are (partners, triplets, bands), occupation has the temperatures first.
+    Returns the sums without and with occupation, (bands, 2) and (temperatures, bands, 2): absorption, emission.
+    """
+    weight = weight[:, np.newaxis]
+    plain, weighted = [], []
+    # g[0]: emission, g[1]: absorption with the sign of n' - n'', g[2]: emission + absorption
+    for g_plain, g_signed, sign, spontaneous in ((g[2] - g[0], g[1], -1, 0), (g[0], g[0], 1, 1)):
+        # First over the bands of one partner, then over the triplets and the bands of the other one
+        over2 = (g_plain @ used[1][:, np.newaxis, :, np.newaxis])[..., 0]
+        plain.append(np.tensordot(used[0] * weight, over2, axes=((0, 1), (0, 2))))
+        over2 = (g_signed @ inverse[1][:, np.newaxis, :, np.newaxis])[..., 0]
+        over1 = (inverse[0][:, np.newaxis, np.newaxis] @ g_signed)[:, :, 0]
+        weighted.append(np.tensordot((occupation[:, 0] + spontaneous) * inverse[0] * weight, over2, axes=((1, 2), (0, 2)))
+                        + sign * np.tensordot(occupation[:, 1] * inverse[1] * weight, over1, axes=((1, 2), (0, 2))))
+    return np.stack(plain, axis=-1), np.stack(weighted, axis=-1)
+
+
+def calculate_phase_space(data):
+    """Calculate the three-phonon phase space; return P3 (ps), WP3 (ps^4) and a note for the files, or None.
+
+    P3 is (q-points, bands, channels), WP3 has the temperatures first. The normalization is that of ShengBTE.
+    """
+    print("\nThree-phonon phase space (P3 and WP3):")
+    if TripletsAtQ is None:
+        print("WARNING! Phase space needs phono3py 4.15 or newer. It is skipped.")
+        return None
+    if (result := read_grid(data)) is None:
+        print("         Phase space is skipped.")
+        return None
+
+    grid, frequency = result
+    grid_point, temperature, weight, sigma = (data[key] for key in ("grid_point", "temperature", "weight", "sigma"))
+    # The acoustic modes at Gamma and imaginary modes are left out, also as partners
+    gamma = np.flatnonzero((grid.addresses == 0).all(axis=1))[0]
+    frequency[gamma, np.argsort(np.abs(frequency[gamma]))[:3]] = 0
+    is_mode = frequency > PHASE_SPACE_CUTOFF
+    n_left_out = weight @ (~is_mode[grid_point]).sum(axis=1) - 3
+    if n_left_out > 0:
+        print(f"WARNING! {n_left_out} of {weight.sum() * frequency.shape[1]} modes are imaginary or below the cutoff "
+              f"({PHASE_SPACE_CUTOFF:g} THz). Their P3 and WP3 are written as 0.")
+    inverse = is_mode / np.where(is_mode, frequency, 1)
+    with np.errstate(over='ignore'):
+        occupation = np.array([1 / np.expm1(47.99243 / T * np.where(is_mode, frequency, 1)) if T > 0 else 0 * inverse
+                               for T in temperature])
+
+    print(f"Calculating P3 and WP3 of {len(grid_point)} q-points at {len(temperature)} temperatures ...", flush=True)
+    n_grid, n_band = float(weight.sum()), frequency.shape[1]
+    p3 = np.zeros((len(grid_point), n_band, 3))
+    wp3 = np.zeros((len(temperature), *p3.shape))
+    for i, point in enumerate(grid_point):
+        triplets = TripletsAtQ(*get_triplets_at_q(point, grid))
+        partners = triplets.triplets[:, 1:].T
+        step = max(1, int(1e9 / (24 * partners.shape[1] * n_band ** 2)))   # at most 1 GB of integration weights
+        for start in range(0, n_band, step):
+            bands = slice(start, start + step)
+            g = compute_integration_weights(triplets, SimpleNamespace(frequencies=frequency), grid,
+                                            frequency[point, bands], sigma, sigma_cutoff=data["sigma_cutoff_width"],
+                                            is_collision_matrix=True, symmetrize_tetrahedra=sigma is None).g
+            p3[i, bands, :2], wp3[:, i, bands, :2] = sum_triplets(
+                g, triplets.weights, is_mode[partners].astype(float), inverse[partners], occupation[:, partners])
+    p3[..., :2] *= is_mode[grid_point][..., np.newaxis] / (np.array([4, 2]) * np.pi * n_grid ** 2 * n_band ** 3)
+    wp3 *= inverse[grid_point][..., np.newaxis] / (2 * n_grid * (2 * np.pi) ** 4)
+    # Processes that are not allowed have rounding noise (1e-50) instead of 0
+    is_allowed = p3 > 1e-12 * p3.max()
+    p3 *= is_allowed
+    wp3 *= is_allowed
+    p3[..., 2] = (2 * p3[..., 0] + p3[..., 1]) / 3
+    wp3[..., 2] = wp3[..., 0] + wp3[..., 1]
+
+    total = weight @ p3[..., 2].sum(axis=1)
+    print(f"P3 summed over the Brillouin zone: {total:.4e} ps")
+    method = "symmetrized tetrahedron method" if sigma is None else f"Gaussian with sigma = {sigma:g} THz"
+    return p3, wp3, (f"# Mesh {' x '.join(map(str, data['mesh']))}, {method}, cutoff {PHASE_SPACE_CUTOFF:g} THz, "
+                     f"phono3py {phono3py.__version__}\n# P3 summed over the Brillouin zone: {total:.4e} ps")
 
 
 def outpath(kappa_file, tag, folder=""):
@@ -452,11 +601,25 @@ def write_scattering(kappa_file, name, folder, frequency, gamma):
                 "#  Frequency(THz)    Tau(ps)", " %10.5f  %14.4f", frequency, lifetime(gamma), by_band=True)
 
 
+def write_phase_space(kappa_file, data, p3, wp3, note):
+    """Write P3, WP3 of every temperature, and the q-point of each row."""
+    write_table(outpath(kappa_file, "Qpoints"), "# q-point of each row in the files vs Frequency",
+                "#  grid_point      q_x          q_y          q_z     weight", " %10d" + " %12.8f" * 3 + " %8d",
+                data["grid_point"], np.column_stack([data["qpoint"], data["weight"]]))
+    for name, unit, folder, values in [("P3", "ps", "", p3)] + [("WP3", "ps^4", f"T{T}K", x)
+                                                                for T, x in zip(data["temperature"], wp3)]:
+        for i, channel in enumerate(("_Absorption", "_Emission", "")):
+            write_table(outpath(kappa_file, f"{name}{channel}VsFrequency", folder),
+                        f"# Three-phonon phase space vs Frequency ({channel[1:].lower() or 'total'})\n{note}",
+                        f"#  Frequency(THz) {name}({unit})", " %10.5f   %14.4e", data["frequency"], values[..., i],
+                        by_band=True)
+
+
 def check_datasets(data):
     """Stop without kappa, warn about outputs that are skipped, and return True for a reducible file.
 
     --lbte --reducible-colmat writes frequency on all grid points but gamma on the irreducible
-    ones, so its modes cannot be paired and only the kappa tensors are written.
+    ones. Then only the kappa tensors are written.
     """
     if data["kappa"] is None:
         print("ERROR! 'kappa' does not exist in the kappa file.")
@@ -468,6 +631,7 @@ def check_datasets(data):
         print("         as in kappa files from --lbte --reducible-colmat.")
         print("         Only kappa tensors vs temperature "
               "(KappaVsT, Kappa_RTAVsT, Kappa_intra*VsT, Kappa_interVsT) are written.")
+        print("         For all files, run phono3py without this option. kappa is the same (phono3py 4.8.1 or newer).")
         return True
     if data["group_velocity"] is None:
         print("ERROR! 'group_velocity' does not exist in the kappa file.")
@@ -523,8 +687,6 @@ def main():
         return
 
     gruneisen = read_gruneisen(argv[2], frequency.shape) if len(argv) == 3 else None
-    if gruneisen is None:
-        gruneisen = run_gruneisen(data["mesh"], frequency.shape)
 
     # Mode-resolved kappa, divided by the number of q-points
     modes = {name: data[key] / weight.sum() for name, key in (("Kappa", "mode_kappa"), ("Kappa_RTA", "mode_kappa_RTA"))
@@ -571,9 +733,6 @@ def main():
                 frequency, data["group_velocity"] * 0.1, by_band=True)
     write_table(outpath(kappa_file, "Gv_amplitudeVsFrequency"), "# Group Velocity amplitude(km/s) vs Frequency",
                 "#  Frequency(THz)    |v|", " %10.5f  %14.4f", frequency, speed * 0.1, by_band=True)
-    if gruneisen is not None:
-        write_table(outpath(kappa_file, "GruneisenVsFrequency"), "# Gruneisen parameter vs Frequency",
-                    "#  Frequency(THz) Gruneisen", " %10.5f   %14.8f", frequency, gruneisen, by_band=True)
     if data["ave_pp"] is not None:
         write_table(outpath(kappa_file, "PqjVsFrequency"), "# Averaged phonon-phonon interaction",
                     "#   Frequency(THz)  PP(eV^2)", " %10.5f      %14.4e", frequency, data["ave_pp"], by_band=True)
@@ -609,6 +768,21 @@ def main():
         if data["gamma_N"] is not None and data["gamma_U"] is not None:
             write_scattering(kappa_file, "_N", folder, frequency, data["gamma_N"][t])
             write_scattering(kappa_file, "_U", folder, frequency, data["gamma_U"][t])
+
+    # Last, so all other files are already written if the job stops here
+    if gruneisen is None:
+        gruneisen = calculate_gruneisen(data)
+    if gruneisen is None:
+        print("         GruneisenVsFrequency output is skipped.")
+    else:
+        write_table(outpath(kappa_file, "GruneisenVsFrequency"), "# Gruneisen parameter vs Frequency",
+                    "#  Frequency(THz) Gruneisen", " %10.5f   %14.8f", frequency, gruneisen, by_band=True)
+    phase_space = calculate_phase_space(data)
+    if phase_space is not None:
+        write_phase_space(kappa_file, data, *phase_space)
+        if renorm_info is not None:
+            print("REMIND! In a 2D material, WP3 grows with a denser mesh (soft ZA modes near Gamma).")
+            print("        Always give the mesh, and compare WP3 only at a similar q-point spacing.")
 
     print("\nConvert HDF5 file to DAT files ... Finished!")
 

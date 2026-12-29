@@ -2,7 +2,9 @@
 
 from sys import argv, exit
 import os
+import re
 import readline
+import warnings
 import numpy as np
 
 
@@ -12,10 +14,12 @@ def usage():
 Usage: poscar2control.py <input>
 
 This script convert POSCAR format to CONTROL format for ShengBTE.
+For the LO-TO splitting, epsilon and Z* are read from BORN or OUTCAR (LEPSILON)
+in the current directory, or entered by hand.
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(0 if '-h' in argv or '--help' in argv else 1)
 
 
 _ELEMENT_SYMBOLS = [
@@ -43,16 +47,17 @@ VDW_RADIUS = {
     'Al': 2.25, 'Si': 2.19, 'P':  1.90, 'S':  1.89, 'Cl': 1.82, 'Ar': 1.83,
     'K':  2.73, 'Ca': 2.62, 'Sc': 2.58, 'Ti': 2.46, 'V':  2.42, 'Cr': 2.45,
     'Mn': 2.45, 'Fe': 2.44, 'Co': 2.40, 'Ni': 2.40, 'Cu': 2.38, 'Zn': 2.39,
-    'Ga': 2.32, 'Ge': 2.29, 'As': 1.88, 'Se': 1.82, 'Br': 1.86, 'Kr': 1.95,
+    'Ga': 2.32, 'Ge': 2.29, 'As': 1.88, 'Se': 1.82, 'Br': 1.86, 'Kr': 2.25,
     'Rb': 3.21, 'Sr': 2.84, 'Y':  2.75, 'Zr': 2.52, 'Nb': 2.56, 'Mo': 2.45,
     'Tc': 2.44, 'Ru': 2.46, 'Rh': 2.44, 'Pd': 2.15, 'Ag': 2.53, 'Cd': 2.49,
     'In': 2.43, 'Sn': 2.42, 'Sb': 2.47, 'Te': 1.99, 'I':  2.04, 'Xe': 2.06,
     'Cs': 3.48, 'Ba': 3.03, 'La': 2.98, 'Ce': 2.88, 'Pr': 2.92, 'Nd': 2.95,
-    'Pm': 2.90, 'Sm': 2.87, 'Eu': 2.83, 'Gd': 2.79, 'Tb': 2.87, 'Dy': 2.81,
-    'Ho': 2.76, 'Er': 2.75, 'Tm': 2.73, 'Yb': 2.76, 'Lu': 2.68, 'Hf': 2.63,
-    'Ta': 2.53, 'W':  2.57, 'Re': 2.49, 'Os': 2.48, 'Ir': 2.41, 'Pt': 2.29,
-    'Au': 2.32, 'Hg': 2.45, 'Tl': 2.47, 'Pb': 2.60, 'Bi': 2.54, 'Po': 2.80,
-    'At': 2.93, 'Rn': 2.02,
+    'Sm': 2.90, 'Eu': 2.87, 'Gd': 2.83, 'Tb': 2.79, 'Dy': 2.87, 'Ho': 2.81,
+    'Er': 2.83, 'Tm': 2.79, 'Yb': 2.80, 'Lu': 2.74, 'Hf': 2.63, 'Ta': 2.53,
+    'W':  2.57, 'Re': 2.49, 'Os': 2.48, 'Ir': 2.41, 'Pt': 2.29, 'Au': 2.32,
+    'Hg': 2.45, 'Tl': 2.47, 'Pb': 2.60, 'Bi': 2.54, 'Ac': 2.80, 'Th': 2.93,
+    'Pa': 2.88, 'U':  2.71, 'Np': 2.82, 'Pu': 2.81, 'Am': 2.83, 'Cm': 3.05,
+    'Cf': 3.05,
 }
 
 
@@ -162,6 +167,8 @@ def unwrap(positions_direct):
 
 def vdw_radii(species):
     """Return the Alvarez vdW radius of each atom in Å (2.00 with a REMIND if not tabulated)."""
+    # The fractional H of VASP (H.25 to H1.75) has the radius of H
+    species = [element.rstrip('.0123456789') for element in species]
     for element in dict.fromkeys(species):
         if element not in VDW_RADIUS:
             print(f"REMIND! No Alvarez vdW radius for {element}. Using 2.00 Angstrom.")
@@ -312,6 +319,128 @@ def ask_supercell():
         print("ERROR! Input must be 3 components and positive integers!")
 
 
+def read_BORN(n_atoms):
+    """Return epsilon and Z* of the symmetry-independent atoms from BORN; ValueError if it does not fit."""
+    with open("BORN", 'r') as f:
+        rows = [line.split() for line in f.readlines()[1:] if line.strip()]
+    if not rows or any(len(row) != 9 for row in rows):
+        raise ValueError("it is not in the BORN format of phonopy")
+    if len(rows) != n_atoms + 1:
+        raise ValueError(f"it has Z* of {len(rows) - 1} atoms, but {n_atoms} are needed")
+    return np.array(rows, dtype=float).reshape(-1, 3, 3)
+
+
+def read_OUTCAR(poscar):
+    """Return epsilon and Z* of all atoms from OUTCAR; ValueError if it does not fit to the POSCAR."""
+    with open("OUTCAR", 'r', errors='replace') as f:
+        text = f.read()
+
+    # The tables are the same as in vaspBorn.py; the numbers of the structure can touch each other
+    epsilon = re.findall(r'MACROSCOPIC STATIC DIELECTRIC TENSOR.*including local field effects in DFT.*\n'
+                         r'.*\n((?:.*\n){3})', text)
+    charges = re.search(r'BORN EFFECTIVE CHARGES(?!.*excluding).*\n(?: *-+ *\n)*'
+                        r'((?:\s*ion +\d+ *\n(?: *[123] .*\n){3})+)', text)
+    if not epsilon or not charges:
+        raise ValueError("it has no dielectric tensor and Born effective charges (LEPSILON = .TRUE.)")
+    borns = re.findall(r'^ *[123] +(\S+) +(\S+) +(\S+)', charges[1], re.MULTILINE)
+    elements = re.findall(r'VRHFIN *= *([A-Z][a-z]?)', text)
+    counts = re.search(r'ions per type *=(.*)', text)
+    lattice, positions = (re.search(rf'{title}.*\n((?:.*\n){{{n}}})', text) for title, n in (
+        ('direct lattice vectors', 3), ('position of ions in fractional coordinates', len(borns) // 3)))
+    if not (counts and lattice and positions):
+        raise ValueError("its structure cannot be read")
+    lattice, positions = (np.array([re.findall(r'-?\d+\.\d+', line)[:3] for line in table[1].splitlines()], dtype=float)
+                          for table in (lattice, positions))
+    species = [element for element, count in zip(elements, counts[1].split()) for _ in range(int(count))]
+    if (species != poscar["species"] or np.abs(lattice - poscar["lattice_matrix"]).max() > 1e-3
+            or np.abs((positions - poscar["positions_direct"] + 0.5) % 1.0 - 0.5).max() > 1e-3):
+        raise ValueError("its structure is not the structure of the POSCAR")
+    return np.array([*epsilon[-1].split(), *np.ravel(borns)], dtype=float).reshape(-1, 3, 3)
+
+
+def is_dielectric(tensor):
+    """Return True if epsilon is at least 1 in every direction."""
+    return np.linalg.eigvalsh((tensor + tensor.T) / 2).min() >= 1
+
+
+def ask_tensor(name, is_epsilon=False):
+    """Ask for a tensor with 3 (diagonal) or 9 components (row by row)."""
+    while True:
+        try:
+            values = np.asarray_chkfinite(input(f"Enter {name}: ").split(), dtype=float)
+        except ValueError:
+            print("ERROR! Invalid input. Please enter numbers separated by spaces.")
+            continue
+        if len(values) not in (3, 9):
+            print("ERROR! Input must be 3 or 9 components!")
+            continue
+        tensor = np.diag(values) if len(values) == 3 else values.reshape(3, 3)
+        if not is_epsilon or is_dielectric(tensor):
+            return tensor
+        print("ERROR! The dielectric tensor must be at least 1 in every direction!")
+
+
+def ask_nac(poscar, lattice_matrix, vac_idx):
+    """Ask for the LO-TO splitting; return epsilon and Z* of all atoms in one array, or None.
+
+    The first source that fits is used: BORN, OUTCAR or typed values. phonopy gives Z* of the
+    equivalent atoms, and applies the symmetry and the sum rule.
+    """
+    if not ask_yes_no("Include the non-analytical correction (LO-TO splitting)? (Y/N): "):
+        return None
+
+    try:
+        from phonopy.structure.atoms import PhonopyAtoms
+        from phonopy.structure.symmetry import Symmetry, symmetrize_borns_and_epsilon
+        from phonopy.file_IO import parse_BORN_from_strings
+        cell = PhonopyAtoms(symbols=poscar["species"], cell=poscar["lattice_matrix"],
+                            scaled_positions=poscar["positions_direct"])
+        atoms = Symmetry(cell).get_independent_atoms()
+    except ImportError:
+        print("REMIND! phonopy is not installed. Z* of every atom is needed.")
+        cell, atoms = None, range(poscar["total_atoms"])
+
+    for name, read_file in (("BORN", lambda: read_BORN(len(atoms))), ("OUTCAR", lambda: read_OUTCAR(poscar))):
+        if not os.path.exists(name):
+            continue
+        try:
+            tensors = read_file()
+            if not is_dielectric(tensors[0]):
+                raise ValueError("its dielectric tensor is below 1")
+            print(f"epsilon and Z* are read from {name}.")
+            break
+        except ValueError as err:
+            print(f"WARNING! {name} is not used: {err}.")
+    else:
+        print("Enter epsilon and Z* (from the cell of the POSCAR):")
+        print("  3 components: xx yy zz")
+        print("  9 components: xx xy xz yx yy yz zx zy zz (row = field direction, as in OUTCAR)")
+        tensors = np.array([ask_tensor("epsilon", is_epsilon=True),
+                            *(ask_tensor(f"Z* of atom {i + 1} ({poscar['species'][i]})") for i in atoms)])
+
+    if len(tensors) <= poscar["total_atoms"]:
+        lines = ["#"] + [" ".join(f"{x:.8f}" for x in tensor.ravel()) for tensor in tensors]
+        nac = parse_BORN_from_strings("\n".join(lines), cell)
+        tensors = np.array([nac["dielectric"], *nac["born"]])
+    epsilon, borns = tensors[0], tensors[1:] - tensors[1:].mean(axis=0)
+    if cell is not None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            borns, epsilon = symmetrize_borns_and_epsilon(tensors[1:], tensors[0], cell)
+    if np.abs(borns - tensors[1:]).max() > 0.1:
+        print("WARNING! Z* changes by more than 0.1 e with the symmetry and the sum rule. Check the values.")
+
+    if vac_idx is not None:
+        # The correction depends on volume * epsilon, and the vacuum was reduced
+        ratio = np.linalg.det(poscar["lattice_matrix"]) / np.linalg.det(lattice_matrix)
+        epsilon = epsilon * ratio
+        print("REMIND! epsilon and Z* must come from the cell of the POSCAR, with the same vacuum.")
+        print(f"        epsilon is multiplied by {ratio:.6f} (old / new cell height) for the smaller cell.")
+        print("REMIND! In a 2D layer the LO-TO splitting is zero at Gamma, but ShengBTE uses the 3D formula.")
+        print("        Compare the thermal conductivity with and without the correction.")
+    return np.array([epsilon, *borns])
+
+
 def ask_phonon_flags():
     """Ask for 3- or 4-phonon scattering and return the last lines of the &flags namelist.
 
@@ -338,16 +467,22 @@ def ask_phonon_flags():
             f"        four_phonon_iteration={convergence}\n&end")
 
 
-def write_CONTROL(filepath, lattice_matrix, species, positions, ngrid, supercell, phonon_flags):
+def write_CONTROL(filepath, lattice_matrix, species, positions, ngrid, supercell, tensors, phonon_flags):
     """Write the CONTROL file of ShengBTE (lfactor 0.1 = Å to nm).
 
     The atoms keep the POSCAR order, because the force constant files use it.
+    The first index of epsilon and born is the field direction, so every line has one column of a tensor.
     """
     elements = list(dict.fromkeys(species))
     vectors = "".join("        lattvec(:,{})= {:.16f}  {:.16f}  {:.16f},\n".format(i, *vector)
                       for i, vector in enumerate(lattice_matrix, start=1))
     atoms = ",\n".join("        positions(:,{})= {:.16f}  {:.16f}  {:.16f}".format(i, *position)
                        for i, position in enumerate(positions, start=1))
+    nac = ""
+    if tensors is not None:
+        names = ["epsilon(:,{})"] + [f"born(:,{{}},{i})" for i in range(1, len(species) + 1)]
+        nac = "".join("        {}= {:.8f}  {:.8f}  {:.8f},\n".format(name.format(i), *column)
+                      for name, tensor in zip(names, tensors) for i, column in enumerate(tensor.T, start=1))
     with open(filepath, 'w') as o:
         o.write(f"""&allocations
         nelements= {len(elements)},
@@ -359,19 +494,20 @@ def write_CONTROL(filepath, lattice_matrix, species, positions, ngrid, supercell
 {vectors}        elements= {' '.join(f'"{element}"' for element in elements)}
         types= {' '.join(str(elements.index(element) + 1) for element in species)},
 {atoms}
-        scell(:)= {' '.join(map(str, supercell))}
+{nac}        scell(:)= {' '.join(map(str, supercell))}
 &end
 &parameters
         T=300.
         scalebroad=1.0
 &end
 &flags
-        nonanalytic=.false.
+        nonanalytic={'.false.' if tensors is None else '.true.'}
         isotopes=.true.
         autoisotopes=.true.
-        nanowire=.false.
+        nanowires=.false.
         onlyharmonic=.false.
-{phonon_flags}""")
+{phonon_flags}
+""")
 
 
 def main():
@@ -386,7 +522,8 @@ def main():
         lattice_matrix, positions = reduce_vacuum(poscar, vac_idx, note)
 
     write_CONTROL("CONTROL.initial", lattice_matrix, poscar["species"], positions,
-                  ask_ngrid(lattice_matrix, vac_idx), ask_supercell(), ask_phonon_flags())
+                  ask_ngrid(lattice_matrix, vac_idx), ask_supercell(), ask_nac(poscar, lattice_matrix, vac_idx),
+                  ask_phonon_flags())
     print("Written: CONTROL.initial")
 
 

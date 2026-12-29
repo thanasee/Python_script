@@ -15,7 +15,7 @@ This script reformat VASP's input structure file to VASP5 Structure file format.
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(0 if '-h' in argv or '--help' in argv else 1)
 
 
 _ELEMENT_SYMBOLS = [
@@ -99,7 +99,7 @@ def read_POSCAR(filepath):
     if is_direct:
         positions_direct = positions % 1.0
         # A tiny negative value (-1e-17) wraps to exactly 1.0; the second % brings it back to 0
-        positions_cartesian = positions_direct @ lattice_matrix
+        positions_cartesian = (positions_direct % 1.0) @ lattice_matrix
     else:
         positions_cartesian = positions * scale
         positions_direct = (positions_cartesian @ np.linalg.inv(lattice_matrix)) % 1.0
@@ -175,7 +175,7 @@ def write_POSCAR(filepath, poscar, direct=True):
             o.write("Selective dynamics\n")
         o.write("Direct\n" if direct else "Cartesian\n")
         for i, (position, label) in enumerate(zip(positions, labels)):
-            o.write("".join(f"{x:20.16f}" for x in position))
+            o.write("".join(f"{x:20.16f}" if -10 < x < 100 else f" {x:20.16f}" for x in position))
             if poscar["selective_dynamics"]:
                 o.write("".join(f"   {flag}" for flag in poscar["flags"][i]))
             o.write(f"   {label:>6s}\n")

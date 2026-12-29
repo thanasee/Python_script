@@ -29,7 +29,7 @@ It reads the primitive and supercell structures, extracts the IFC2 from a specif
 
 This script was developed by Thanasee Thanasarnsurapong.
 """)
-    exit(0)
+    exit(0 if '-h' in argv or '--help' in argv else 1)
 
 
 def run_command(command):
